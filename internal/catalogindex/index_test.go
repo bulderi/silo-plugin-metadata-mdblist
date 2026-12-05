@@ -292,10 +292,16 @@ func TestCommittedIndex(t *testing.T) {
 	if entry.Manifest.GetVersion() == current.GetVersion() && entry.Manifest.GetPluginId() != current.GetPluginId() {
 		t.Fatalf("index plugin_id = %q, manifest.json has %q", entry.Manifest.GetPluginId(), current.GetPluginId())
 	}
+	if entry.Manifest.GetChecksum() != "" {
+		t.Fatal("index.json must not advertise a manifest checksum placeholder")
+	}
 	repoURL := current.GetPresentation().GetSourceUrl()
 	base := repoURL + "/releases/download/v" + entry.Manifest.GetVersion() + "/"
-	if entry.RepoURL != repoURL || entry.ChecksumsURL != base+"checksums.txt" {
-		t.Fatalf("repo_url %q, checksums_url %q (want %q)", entry.RepoURL, entry.ChecksumsURL, repoURL)
+	if entry.RepoURL != repoURL || entry.ChecksumsURL != base+"checksums.txt" || entry.BundleURL != base+"plugin.sigstore.json" {
+		t.Fatalf("repo_url %q, checksums_url %q, bundle_url %q (want %q)", entry.RepoURL, entry.ChecksumsURL, entry.BundleURL, repoURL)
+	}
+	if len(entry.Binaries) != len(entry.Manifest.GetSupportedPlatforms()) {
+		t.Fatalf("binaries = %d, want %d", len(entry.Binaries), len(entry.Manifest.GetSupportedPlatforms()))
 	}
 	for _, p := range entry.Manifest.GetSupportedPlatforms() {
 		bin, ok := entry.Binaries[p.GetOs()+"/"+p.GetArch()]

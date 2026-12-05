@@ -10,7 +10,7 @@ plugin-specific workflow.
 This repository is an independent fork of
 [`Silo-Server/silo-plugin-metadata-mdblist`](https://github.com/Silo-Server/silo-plugin-metadata-mdblist)
 and is maintained directly here — including the MDBList lookup client, rating
-sources, web CSS and ligature font in `extras/`, and its install index
+sources, web CSS and ligature font in `extras/`, and its repository index
 (`index.json`, written by `cmd/genindex` from `internal/catalogindex`). Plugin
 contracts still belong in
 [`silo-plugin-sdk`](https://github.com/Silo-Server/silo-plugin-sdk), and host
@@ -27,7 +27,8 @@ a ligature in `extras/font/build.py`.
 
 ## Development setup
 
-Use the Go version declared in `go.mod`. A local `go.work` may point at a sibling
+Use the Go version declared in `go.mod`, and install `jq` for the `Makefile`
+build targets. A local `go.work` may point at a sibling
 SDK checkout while developing both repositories, but committed code and CI must
 resolve the tagged SDK dependency with `GOWORK=off`. Never commit real MDBList
 API keys, deployment URLs, captured responses from a private library, or a

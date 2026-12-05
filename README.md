@@ -251,10 +251,10 @@ tags, such as `has-trailer` and `2k-blu-ray`.
 
 MDBList reports each rating twice: `value` on the source's own scale and
 `score` normalised to 0-100. The scales are not uniform (IMDb's `value` is out
-of 10, TMDB's, Rotten Tomatoes' and Metacritic's out of 100, Letterboxd's
-doubled to 10, Roger Ebert's out of 4), so `score` is the input wherever it is
-present, and the per-source conversion is pinned to
-`provider/testdata/movie_jaws.json`.
+of 10, TMDB's, Rotten Tomatoes' and Metacritic's out of 100, Roger Ebert's out
+of 4, and Letterboxd's has shifted between 0-10 and 0-5), so `score` is the
+input wherever it is present, and `value` fallback is used only for sources
+whose scale is pinned to `provider/testdata/movie_jaws.json`.
 
 The ratings Struct carries the four flat keys plus a `sources` object:
 
@@ -346,8 +346,7 @@ commits that `index.json` to `main`, which is the file the install URL serves.
 
 From 1.0.0 this build has its own semantic version, which Silo compares to
 offer updates: a fix raises the patch number, a feature the minor number, and a
-change an administrator has to act on the major number. Each release's
-CHANGELOG section names the official version it is based on.
+change an administrator has to act on the major number.
 
 Each release from 0.5.2-letterboxd on is signed. Silo verifies that this
 repository's release workflow built the binary from the version's tag and shows
@@ -357,21 +356,6 @@ the installation as verified. To check a download yourself:
 gh attestation verify plugin-linux-amd64 \
   --repo bulderi/silo-plugin-metadata-mdblist \
   --source-ref refs/tags/v<version>
-```
-
-### Keeping up with the official plugin
-
-This fork is the official plugin plus its own commits: the plugin changes, the
-logo CSS, the install index and its release tooling, and the index commits the
-release workflow adds. With the official repository as the `upstream` remote,
-move them onto a new official version with a rebase, run the tests, and
-push:
-
-```sh
-git fetch upstream
-git rebase upstream/main
-GOWORK=off go test -race ./...
-git push --force-with-lease origin main
 ```
 
 ## Contributing

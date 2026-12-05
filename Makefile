@@ -23,6 +23,7 @@ logos:
 	python3 extras/font/build.py
 
 build-all:
+	@test -n "$(PLATFORMS)" || { echo "PLATFORMS is empty (is jq installed?)" >&2; exit 1; }
 	@mkdir -p dist
 	@set -e; for platform in $(PLATFORMS); do \
 		GOOS=$${platform%%/*} GOARCH=$${platform##*/} CGO_ENABLED=0 \
