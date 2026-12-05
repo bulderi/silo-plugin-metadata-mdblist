@@ -9,6 +9,19 @@ version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
 
+## 1.0.2 — 2026-12-05
+
+- Letterboxd ratings now require MDBList's normalised `score` instead of
+  converting its `value` field, which MDBList changed from a 0–10 scale to
+  0–5 stars.
+- HTTP redirects are restricted to `https://api.mdblist.com`, and every
+  `apikey` parameter is redacted from transport and request-build errors.
+- Mistyped control fields (`error`, `response`, `type`) in a JSON response
+  now report an unusable answer instead of being ignored as an empty title.
+- Single-lookup fallbacks after an unmatched batch answer now stop early on
+  quota exhaustion, rejected keys, cleared keys, or budget expiry instead of
+  sending doomed requests for the remaining titles.
+
 ## 1.0.1 — 2026-11-22
 
 Based on the official 0.5.2. The plugin itself is unchanged; this release
