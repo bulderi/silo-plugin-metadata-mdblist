@@ -52,15 +52,17 @@ type mediaResponse struct {
 	Response *bool  `json:"response"`
 }
 
-// decodeMedia decodes one title. A field of an unexpected type is left at its
-// zero value instead of discarding the title: encoding/json still fills every
-// other field and reports only the first mismatch. A body that is not an
-// object at all is still an error.
+// decodeMedia decodes one title. A data field of an unexpected type is left at
+// its zero value instead of discarding the title: encoding/json still fills
+// every other field and reports only the first mismatch. A body that is not an
+// object at all, or that mistypes a control field ("error", "response", or
+// "type"), is still an error so a failure or mismatched record is never treated
+// as an empty title.
 func decodeMedia(data []byte, label string) (*mediaResponse, error) {
 	var decoded mediaResponse
 	err := json.Unmarshal(data, &decoded)
 	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &typeErr) && typeErr.Field != "" {
+	if errors.As(err, &typeErr) && typeErr.Field != "" && !isControlField(typeErr.Field) {
 		log.Printf("mdblist: %s: ignoring a mistyped field: %v", label, err)
 		return &decoded, nil
 	}
@@ -68,6 +70,15 @@ func decodeMedia(data []byte, label string) (*mediaResponse, error) {
 		return nil, err
 	}
 	return &decoded, nil
+}
+
+func isControlField(field string) bool {
+	switch field {
+	case "error", "response", "type":
+		return true
+	default:
+		return false
+	}
 }
 
 // mediaIDs is the response's "ids" object. MDBList types imdb as a string and

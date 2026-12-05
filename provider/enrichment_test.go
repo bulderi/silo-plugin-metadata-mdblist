@@ -66,21 +66,20 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 		wantFlat Ratings
 	}{
 		{
-			// The audience score's "value" scale is unobserved (see
-			// applyRatings), so it counts only with a score.
+			// Unpinned or shifted "value" scales (audience, letterboxd) count
+			// only with a score.
 			name:    "an unpinned scale is used only with a score",
-			ratings: `[{"source":"audience","value":4.5,"score":null}]`,
+			ratings: `[{"source":"audience","value":4.5,"score":null},{"source":"letterboxd","value":3.9,"score":null}]`,
 			want:    nil,
 		},
 		{
 			name: "a pinned scale converts a value without a score",
 			ratings: `[{"source":"tomatoes","value":91,"score":null},{"source":"tmdb","value":72},{"source":"imdb","value":6.4},` +
-				`{"source":"letterboxd","value":7.4,"score":null},{"source":"metacritic","value":66},{"source":"rogerebert","value":3.5}]`,
+				`{"source":"metacritic","value":66},{"source":"rogerebert","value":3.5}]`,
 			want: map[string]RatingSource{
 				RatingSourceRTCritic:   {Score: 91},
 				RatingSourceTMDB:       {Score: 72},
 				RatingSourceIMDB:       {Score: 64},
-				RatingSourceLetterboxd: {Score: 74},
 				RatingSourceMetacritic: {Score: 66},
 				RatingSourceRogerEbert: {Score: 87.5},
 			},

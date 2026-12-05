@@ -500,17 +500,17 @@ func TestGetMetadataWithoutUsableIDMakesNoRequest(t *testing.T) {
 
 	tests := []struct {
 		name        string
-		providerIDs map[string]string
+		externalIDs map[string]string
 	}{
-		{name: "no provider ids at all", providerIDs: nil},
-		{name: "empty provider ids", providerIDs: map[string]string{}},
-		{name: "only ids mdblist cannot be queried by", providerIDs: map[string]string{"tvdb": "81189", "plex": "abc"}},
-		{name: "imdb id missing its tt prefix", providerIDs: map[string]string{"imdb": "0073195"}},
-		{name: "imdb id that is only the prefix", providerIDs: map[string]string{"imdb": "tt"}},
-		{name: "imdb id with non-digits after the prefix", providerIDs: map[string]string{"imdb": "ttabc"}},
-		{name: "empty imdb id", providerIDs: map[string]string{"imdb": ""}},
-		{name: "non-numeric tmdb id", providerIDs: map[string]string{"tmdb": "not-a-number"}},
-		{name: "empty tmdb id", providerIDs: map[string]string{"tmdb": ""}},
+		{name: "no external ids at all", externalIDs: nil},
+		{name: "empty external ids", externalIDs: map[string]string{}},
+		{name: "only ids mdblist cannot be queried by", externalIDs: map[string]string{"tvdb": "81189", "plex": "abc"}},
+		{name: "imdb id missing its tt prefix", externalIDs: map[string]string{"imdb": "0073195"}},
+		{name: "imdb id that is only the prefix", externalIDs: map[string]string{"imdb": "tt"}},
+		{name: "imdb id with non-digits after the prefix", externalIDs: map[string]string{"imdb": "ttabc"}},
+		{name: "empty imdb id", externalIDs: map[string]string{"imdb": ""}},
+		{name: "non-numeric tmdb id", externalIDs: map[string]string{"tmdb": "not-a-number"}},
+		{name: "empty tmdb id", externalIDs: map[string]string{"tmdb": ""}},
 	}
 
 	for _, tt := range tests {
@@ -521,14 +521,14 @@ func TestGetMetadataWithoutUsableIDMakesNoRequest(t *testing.T) {
 			client := transport.client("test-key")
 
 			result, err := client.GetMetadata(context.Background(), Request{
-				ExternalIDs: tt.providerIDs,
+				ExternalIDs: tt.externalIDs,
 				ContentType: "movie",
 			})
 			if err != nil {
 				t.Fatalf("GetMetadata() returned error: %v", err)
 			}
 			if result != nil {
-				t.Fatalf("GetMetadata() = %+v, want no result for %+v", result, tt.providerIDs)
+				t.Fatalf("GetMetadata() = %+v, want no result for %+v", result, tt.externalIDs)
 			}
 			if paths, _ := transport.pathsAndKeys(); len(paths) != 0 {
 				t.Fatalf("made %d MDBList request(s) %v, want none", len(paths), paths)
@@ -573,13 +573,13 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 	fixture := jawsFixture(t)
 	tests := []struct {
 		name        string
-		providerIDs map[string]string
+		externalIDs map[string]string
 		itemType    string
 		wantPath    string
 	}{
 		{
 			name:        "movie by imdb id",
-			providerIDs: map[string]string{"imdb": "tt0073195"},
+			externalIDs: map[string]string{"imdb": "tt0073195"},
 			itemType:    "movie",
 			wantPath:    "/imdb/movie/tt0073195",
 		},
@@ -587,73 +587,73 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 			// TMDB IDs are integers, the form MDBList's batch endpoint
 			// documents, so they win whenever both are present.
 			name:        "tmdb is preferred when both ids are present",
-			providerIDs: map[string]string{"imdb": "tt0073195", "tmdb": "578"},
+			externalIDs: map[string]string{"imdb": "tt0073195", "tmdb": "578"},
 			itemType:    "movie",
 			wantPath:    "/tmdb/movie/578",
 		},
 		{
 			name:        "tmdb ids are sent in canonical decimal form",
-			providerIDs: map[string]string{"tmdb": " 0578 "},
+			externalIDs: map[string]string{"tmdb": " 0578 "},
 			itemType:    "movie",
 			wantPath:    "/tmdb/movie/578",
 		},
 		{
 			name:        "a malformed tmdb id falls back to imdb",
-			providerIDs: map[string]string{"imdb": "tt0073195", "tmdb": "not-a-number"},
+			externalIDs: map[string]string{"imdb": "tt0073195", "tmdb": "not-a-number"},
 			itemType:    "movie",
 			wantPath:    "/imdb/movie/tt0073195",
 		},
 		{
 			name:        "movie by tmdb id when imdb is missing",
-			providerIDs: map[string]string{"tmdb": "578"},
+			externalIDs: map[string]string{"tmdb": "578"},
 			itemType:    "movie",
 			wantPath:    "/tmdb/movie/578",
 		},
 		{
 			name:        "silo series maps to the mdblist show path",
-			providerIDs: map[string]string{"tmdb": "1396"},
+			externalIDs: map[string]string{"tmdb": "1396"},
 			itemType:    "series",
 			wantPath:    "/tmdb/show/1396",
 		},
 		{
 			name:        "show is accepted as a series alias",
-			providerIDs: map[string]string{"imdb": "tt0903747"},
+			externalIDs: map[string]string{"imdb": "tt0903747"},
 			itemType:    "show",
 			wantPath:    "/imdb/show/tt0903747",
 		},
 		{
 			name:        "tv is accepted as a series alias",
-			providerIDs: map[string]string{"imdb": "tt0903747"},
+			externalIDs: map[string]string{"imdb": "tt0903747"},
 			itemType:    "tv",
 			wantPath:    "/imdb/show/tt0903747",
 		},
 		{
 			name:        "item type case and whitespace are normalised",
-			providerIDs: map[string]string{"imdb": "tt0073195"},
+			externalIDs: map[string]string{"imdb": "tt0073195"},
 			itemType:    "  Movie ",
 			wantPath:    "/imdb/movie/tt0073195",
 		},
 		{
 			name:        "imdb ids are lowercased and trimmed",
-			providerIDs: map[string]string{"imdb": " TT0073195 "},
+			externalIDs: map[string]string{"imdb": " TT0073195 "},
 			itemType:    "movie",
 			wantPath:    "/imdb/movie/tt0073195",
 		},
 		{
 			name:        "external id keys are matched case and whitespace insensitively",
-			providerIDs: map[string]string{" IMDB ": "tt0073195"},
+			externalIDs: map[string]string{" IMDB ": "tt0073195"},
 			itemType:    "movie",
 			wantPath:    "/imdb/movie/tt0073195",
 		},
 		{
 			name:        "mixed-case tmdb key still beats imdb",
-			providerIDs: map[string]string{"imdb": "tt0073195", " TMDB ": "578"},
+			externalIDs: map[string]string{"imdb": "tt0073195", " TMDB ": "578"},
 			itemType:    "movie",
 			wantPath:    "/tmdb/movie/578",
 		},
 		{
 			name:        "exact lowercase key wins over mixed-case duplicate",
-			providerIDs: map[string]string{"tmdb": "578", "TMDB": "999"},
+			externalIDs: map[string]string{"tmdb": "578", "TMDB": "999"},
 			itemType:    "movie",
 			wantPath:    "/tmdb/movie/578",
 		},
@@ -671,7 +671,7 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 				client := transport.client("test-key")
 
 				result, err := client.GetMetadata(context.Background(), Request{
-					ExternalIDs: tt.providerIDs,
+					ExternalIDs: tt.externalIDs,
 					ContentType: tt.itemType,
 				})
 				synctest.Wait()
@@ -755,6 +755,9 @@ func TestGetMetadataReportsWhyMDBListCannotAnswer(t *testing.T) {
 		{name: "truncated json", apiKey: "k", status: http.StatusOK, body: `{"ratings":[`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 		{name: "an html error page instead of json", apiKey: "k", status: http.StatusOK, body: `<html><body>nope</body></html>`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 		{name: "a non-object json body", apiKey: "k", status: http.StatusOK, body: `[]`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped error control field", apiKey: "k", status: http.StatusOK, body: `{"error":{"message":"limit"}}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped response control field", apiKey: "k", status: http.StatusOK, body: `{"response":"False"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped type control field", apiKey: "k", status: http.StatusOK, body: `{"type":123,"ratings":[{"source":"imdb","value":8.1}]}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 	}
 
 	for _, tt := range tests {

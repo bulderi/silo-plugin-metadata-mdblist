@@ -185,6 +185,39 @@ func TestUnmatchedBatchAnswerFallsBackToSingleLookups(t *testing.T) {
 	})
 }
 
+// TestUnmatchedBatchFallbackAbortsOnKeyRejected verifies that a client-wide
+// failure during single-lookup fallback stops immediately rather than firing
+// doomed requests for every remaining unanswered ID.
+func TestUnmatchedBatchFallbackAbortsOnKeyRejected(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method == http.MethodGet {
+				return mockResponse{status: http.StatusUnauthorized, body: `{"error":"Invalid API key"}`}
+			}
+			return mockResponse{body: "[" +
+				movieBody("tt0000001", 1, 1.1) + "," +
+				movieBody("tt9999999", 2, 2.2) + "]"}
+		})
+		client := transport.client("test-key")
+
+		outcomes := lookupAllOutcomes(client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+
+		if outcomes["tt0000001"].err != nil || resultIMDB(outcomes["tt0000001"].result) != 1.1 {
+			t.Fatalf("tt0000001 = (%+v, %v), want 1.1 from the batch", outcomes["tt0000001"].result, outcomes["tt0000001"].err)
+		}
+		for _, id := range []string{"tt0000002", "tt0000003", "tt0000004"} {
+			if outcomes[id].result != nil || !errors.Is(outcomes[id].err, ErrKeyRejected) {
+				t.Fatalf("%s = (%+v, %v), want ErrKeyRejected", id, outcomes[id].result, outcomes[id].err)
+			}
+		}
+		// One batch plus only the first failed single lookup; the other two unanswered IDs abort immediately.
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests, want 2 (1 batch + 1 single before abort)", got)
+		}
+	})
+}
+
 func TestBatchSendsTMDBIDsAsNumbers(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

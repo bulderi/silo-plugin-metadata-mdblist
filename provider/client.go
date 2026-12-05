@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,7 +19,10 @@ import (
 )
 
 // defaultBaseURL is the MDBList API root.
-const defaultBaseURL = "https://api.mdblist.com"
+const (
+	defaultBaseHost = "api.mdblist.com"
+	defaultBaseURL  = "https://" + defaultBaseHost
+)
 
 // defaultUserAgent identifies the plugin to MDBList, which sits behind
 // Cloudflare; main.go appends the build version.
@@ -94,7 +98,10 @@ type Client struct {
 // NewClient builds a client with no API key; Configure supplies one later.
 func NewClient(opts ...Option) *Client {
 	c := &Client{
-		httpClient: &http.Client{Timeout: defaultTimeout},
+		httpClient: &http.Client{
+			Timeout:       defaultTimeout,
+			CheckRedirect: checkRedirect,
+		},
 		// MDBList allows 1000 reads per fixed five-minute window on every
 		// tier, on top of the daily quota: 3.33 a second. Three a second with
 		// a burst of three stays under it however the window boundaries fall.
@@ -178,20 +185,14 @@ func (c *Client) fetchMedia(ctx context.Context, idProvider, mediaType, external
 // title, rather than refusing the request or failing. err says why a lookup
 // that was not accepted got no answer.
 func (c *Client) fetchSingle(ctx context.Context, key batchKey, externalID string) (*mediaResponse, bool, error) {
-	apiKey := c.currentAPIKey()
-	if apiKey == "" {
-		return nil, false, ErrNotConfigured
-	}
-	endpoint := fmt.Sprintf("%s/%s/%s/%s?apikey=%s",
-		defaultBaseURL,
+	path := fmt.Sprintf("/%s/%s/%s",
 		url.PathEscape(key.idProvider),
 		url.PathEscape(key.mediaType),
 		url.PathEscape(externalID),
-		url.QueryEscape(apiKey),
 	)
 	label := key.idProvider + "/" + key.mediaType + "/" + externalID
 
-	status, body, err := c.send(ctx, http.MethodGet, endpoint, nil, maxResponseBody, label)
+	status, body, err := c.send(ctx, http.MethodGet, path, nil, maxResponseBody, label)
 	if err != nil {
 		return nil, false, err
 	}
@@ -252,11 +253,14 @@ func rejected(status int) error {
 	return fmt.Errorf("%w: HTTP %d", ErrKeyRejected, status)
 }
 
-// send runs one request through the quota pause and the rate limiter, and
-// records what the response says about the remaining quota. err is set when
-// there is no response worth reading: paused, limiter refused, transport
-// failure, or 429.
-func (c *Client) send(ctx context.Context, method, endpoint string, payload []byte, limit int64, label string) (status int, body []byte, err error) {
+// send runs one request against defaultBaseURL through the API key check, the
+// quota pause, and the rate limiter, and records what the response says about
+// the remaining quota. err is set when there is no response worth reading: no
+// key, paused, limiter refused, transport failure, or 429.
+func (c *Client) send(ctx context.Context, method, path string, payload []byte, limit int64, label string) (status int, body []byte, err error) {
+	if c.currentAPIKey() == "" {
+		return 0, nil, ErrNotConfigured
+	}
 	if c.coolingDown() {
 		return 0, nil, ErrQuotaExhausted
 	}
@@ -264,10 +268,17 @@ func (c *Client) send(ctx context.Context, method, endpoint string, payload []by
 		log.Printf("mdblist: rate limiter declined %s: %v", label, err)
 		return 0, nil, fmt.Errorf("%w: rate limiter: %v", ErrUnavailable, err)
 	}
+	apiKey := c.currentAPIKey()
+	if apiKey == "" {
+		// The key may have been cleared while this request waited its turn.
+		return 0, nil, ErrNotConfigured
+	}
 	if c.coolingDown() {
 		// The pause may have begun while this request waited its turn.
 		return 0, nil, ErrQuotaExhausted
 	}
+
+	endpoint := defaultBaseURL + path + "?apikey=" + url.QueryEscape(apiKey)
 
 	var reader io.Reader
 	if payload != nil {
@@ -275,8 +286,9 @@ func (c *Client) send(ctx context.Context, method, endpoint string, payload []by
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		log.Printf("mdblist: build request for %s: %v", label, err)
-		return 0, nil, fmt.Errorf("%w: build request: %v", ErrUnavailable, err)
+		msg := redact(err.Error())
+		log.Printf("mdblist: build request for %s: %s", label, msg)
+		return 0, nil, fmt.Errorf("%w: build request: %s", ErrUnavailable, msg)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
@@ -310,16 +322,41 @@ func (c *Client) send(ctx context.Context, method, endpoint string, payload []by
 	return resp.StatusCode, body, nil
 }
 
-// redact strips the API key from a transport error, which embeds the URL.
-func redact(message string) string {
-	if index := strings.Index(message, "apikey="); index >= 0 {
-		end := strings.IndexAny(message[index:], "&\" ")
-		if end < 0 {
-			return message[:index] + "apikey=REDACTED"
-		}
-		return message[:index] + "apikey=REDACTED" + message[index+end:]
+// checkRedirect keeps every outbound request on https://api.mdblist.com so a
+// redirect can never downgrade the connection or send the API key elsewhere.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
 	}
-	return message
+	if req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, defaultBaseHost) {
+		return fmt.Errorf("refusing redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+	}
+	return nil
+}
+
+// redact strips every apikey query parameter from a transport error, which
+// embeds the request URL.
+func redact(message string) string {
+	const prefix = "apikey="
+	var b strings.Builder
+	for {
+		index := strings.Index(message, prefix)
+		if index < 0 {
+			if b.Len() == 0 {
+				return message
+			}
+			b.WriteString(message)
+			return b.String()
+		}
+		b.WriteString(message[:index])
+		b.WriteString("apikey=REDACTED")
+		rest := message[index+len(prefix):]
+		end := strings.IndexAny(rest, "&\"' \t\r\n)]}>")
+		if end < 0 {
+			return b.String()
+		}
+		message = rest[end:]
+	}
 }
 
 func (c *Client) coolingDown() bool {

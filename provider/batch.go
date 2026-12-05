@@ -200,15 +200,9 @@ func (c *Client) resolve(ctx context.Context, key batchKey, ids []string) (resul
 // fetchBatch sends one batch request. err is set exactly when the outcome is
 // batchFailed.
 func (c *Client) fetchBatch(ctx context.Context, key batchKey, ids []string) (map[string]lookupResult, batchOutcome, error) {
-	apiKey := c.currentAPIKey()
-	if apiKey == "" {
-		return nil, batchFailed, ErrNotConfigured
-	}
-	endpoint := fmt.Sprintf("%s/%s/%s/?apikey=%s",
-		defaultBaseURL,
+	path := fmt.Sprintf("/%s/%s/",
 		url.PathEscape(key.idProvider),
 		url.PathEscape(key.mediaType),
-		url.QueryEscape(apiKey),
 	)
 	label := fmt.Sprintf("batch of %d %s/%s", len(ids), key.idProvider, key.mediaType)
 
@@ -220,7 +214,7 @@ func (c *Client) fetchBatch(ctx context.Context, key batchKey, ids []string) (ma
 		return nil, batchFailed, fmt.Errorf("%w: encode batch: %v", ErrUnavailable, err)
 	}
 
-	status, body, err := c.send(ctx, http.MethodPost, endpoint, payload, maxBatchBody, label)
+	status, body, err := c.send(ctx, http.MethodPost, path, payload, maxBatchBody, label)
 	if err != nil {
 		return nil, batchFailed, err
 	}
@@ -307,16 +301,37 @@ func (c *Client) fetchBatch(ctx context.Context, key batchKey, ids []string) (ma
 	}
 	if unmatched > 0 {
 		// A dropped answer may belong to any unanswered ID, so those are
-		// asked singly instead of being recorded as unknown titles.
+		// asked singly instead of being recorded as unknown titles. Stop
+		// early if a client-wide failure or the batch budget cuts the loop
+		// short, so remaining IDs do not issue doomed requests.
 		log.Printf("mdblist: %d answers to %s matched no requested ID; looking up the unanswered IDs singly", unmatched, label)
+		var stopErr error
 		for _, id := range ids {
-			if _, answered := answers[id]; !answered {
-				response, _, err := c.fetchSingle(ctx, key, id)
-				answers[id] = lookupResult{response: response, err: err}
+			if _, answered := answers[id]; answered {
+				continue
+			}
+			if stopErr != nil {
+				answers[id] = lookupResult{err: stopErr}
+				continue
+			}
+			response, _, err := c.fetchSingle(ctx, key, id)
+			answers[id] = lookupResult{response: response, err: err}
+			if isAbortFallbackError(ctx, err) {
+				stopErr = err
 			}
 		}
 	}
 	return answers, batchAnswered, nil
+}
+
+func isAbortFallbackError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	return ctx.Err() != nil ||
+		errors.Is(err, ErrQuotaExhausted) ||
+		errors.Is(err, ErrKeyRejected) ||
+		errors.Is(err, ErrNotConfigured)
 }
 
 // batchIDs encodes IDs the way the endpoint's schema types them: TMDB IDs as

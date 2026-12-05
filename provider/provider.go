@@ -207,10 +207,11 @@ func cleanLabels(values []string) []string {
 //
 // Each entry in MDBList's response carries "value" (on the source's own scale)
 // and "score" (normalised to 0-100). Because "value" scales vary across sources
-// (imdb 8.1/10, tmdb 76/100, letterboxd 8/10, rogerebert 4/4), "score" is the
-// primary input and "value" is used only when valueScale is pinned to
-// testdata/movie_jaws.json. A source with valueScale == 0 (Rotten Tomatoes
-// audience, Metacritic users, MyAnimeList) requires "score".
+// (imdb 8.1/10, tmdb 76/100, rogerebert 4/4) and have shifted over time
+// (letterboxd moved from 0-10 to 0-5), "score" is the primary input and "value"
+// is used only when valueScale is pinned to testdata/movie_jaws.json. A source
+// with valueScale == 0 (Rotten Tomatoes audience, Letterboxd, Metacritic users,
+// MyAnimeList) requires "score".
 //
 // Trakt's rating is omitted: Trakt has blocked MDBList's API access, so its
 // figure is stale or missing, and Silo keeps at most eight declared sources per
@@ -262,9 +263,11 @@ var ratingSpecs = []ratingSpec{
 		applyFlat: func(r *Ratings, p parsedRating) { r.RTAudience = math.Round(p.score) },
 	},
 	{
-		key:        RatingSourceLetterboxd,
-		aliases:    []string{"letterboxd"},
-		valueScale: 10, // fixture: value 8 (doubled 5-star scale) -> score 80
+		// MDBList changed Letterboxd's native "value" scale from 0-10 to 0-5
+		// stars while always supplying "score", so require "score" rather than
+		// guessing a scale.
+		key:     RatingSourceLetterboxd,
+		aliases: []string{"letterboxd"},
 	},
 	{
 		key:        RatingSourceMetacritic,
