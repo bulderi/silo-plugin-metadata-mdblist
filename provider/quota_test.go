@@ -3,41 +3,28 @@ package provider
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-// fakeClock is a settable time source for the quota pause.
-type fakeClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-func (c *fakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *fakeClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	c.mu.Unlock()
-}
-
-// fetchOne looks up one title. A spent quota is an expected answer in these
-// tests and comes back as a nil response; any other error fails the test.
-func fetchOne(t *testing.T, client *Client) *mediaResponse {
+// lookupOne looks up Jaws by IMDb ID. A spent quota is an expected answer in
+// these tests and comes back as a nil result; any other error fails the test.
+func lookupOne(t *testing.T, client *Client) *Result {
 	t.Helper()
-	response, err := client.FetchMedia(context.Background(), "imdb", "movie", "tt0073195")
+	result, err := client.GetMetadata(context.Background(), Request{
+		ExternalIDs: map[string]string{"imdb": "tt0073195"},
+		ContentType: "movie",
+	})
+	synctest.Wait()
 	if err != nil && !errors.Is(err, ErrQuotaExhausted) {
-		t.Fatalf("FetchMedia() returned error: %v", err)
+		t.Fatalf("GetMetadata() returned error: %v", err)
 	}
-	return response
+	return result
 }
 
 // TestQuota429PausesUntilRetryAfter is the "downgraded key" case: once MDBList
@@ -45,192 +32,293 @@ func fetchOne(t *testing.T, client *Client) *mediaResponse {
 // time it names.
 func TestQuota429PausesUntilRetryAfter(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var limited bool
+		var mu sync.Mutex
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			mu.Lock()
+			defer mu.Unlock()
+			if !limited {
+				limited = true
+				return mockResponse{
+					status:  http.StatusTooManyRequests,
+					headers: http.Header{"Retry-After": []string{"600"}},
+					body:    `{"error":"API rate limit exceeded!"}`,
+				}
+			}
+			return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
+		})
+		client := transport.client("test-key")
 
-	var limited bool
-	var mu sync.Mutex
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !limited {
-			limited = true
-			w.Header().Set("Retry-After", "600")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":"API rate limit exceeded!"}`)
-			return
+		for i := range 4 {
+			result, err := client.GetMetadata(context.Background(), Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if result != nil || !errors.Is(err, ErrQuotaExhausted) {
+				t.Fatalf("lookup %d = (%+v, %v), want ErrQuotaExhausted", i, result, err)
+			}
 		}
-		_, _ = io.WriteString(w, movieBody("tt0073195", 578, 8.1))
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests while paused, want only the one that was refused", got)
+		}
+
+		time.Sleep(601 * time.Second)
+		if result := lookupOne(t, client); resultIMDB(result) != 8.1 {
+			t.Fatalf("after Retry-After got %+v, want the title", result)
+		}
 	})
-	clock := &fakeClock{now: time.Date(2026, 9, 25, 12, 0, 0, 0, time.UTC)}
-	client := api.client(0)
-	client.now = clock.Now
-
-	for i := range 4 {
-		response, err := client.FetchMedia(context.Background(), "imdb", "movie", "tt0073195")
-		if response != nil || !errors.Is(err, ErrQuotaExhausted) {
-			t.Fatalf("lookup %d = (%+v, %v), want ErrQuotaExhausted", i, response, err)
-		}
-	}
-	if got := len(api.seen()); got != 1 {
-		t.Fatalf("made %d requests while paused, want only the one that was refused", got)
-	}
-
-	clock.Advance(601 * time.Second)
-	if response := fetchOne(t, client); imdbRating(response) != 8.1 {
-		t.Fatalf("after Retry-After got %+v, want the title", response)
-	}
 }
 
 func TestDaily429WithoutRetryAfterPausesUntilUTCMidnight(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// Move bubble clock from 00:00 UTC to 18:30 UTC.
+		time.Sleep(18*time.Hour + 30*time.Minute)
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"error":"Daily API limit exceeded!"}`)
+		transport := newStaticTransport(http.StatusTooManyRequests, `{"error":"Daily API limit exceeded!"}`)
+		client := transport.client("test-key")
+
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want 1", got)
+		}
+
+		// Just before UTC midnight (23:59): still paused.
+		time.Sleep(5*time.Hour + 28*time.Minute)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests before UTC midnight, want 1", got)
+		}
+
+		// Past UTC midnight (00:01): pause expires and requests resume.
+		time.Sleep(2 * time.Minute)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests after UTC midnight, want 2", got)
+		}
 	})
-	clock := &fakeClock{now: time.Date(2026, 9, 25, 18, 30, 0, 0, time.UTC)}
-	client := api.client(0)
-	client.now = clock.Now
-
-	fetchOne(t, client)
-
-	client.quotaMu.Lock()
-	until := client.cooldownUntil
-	client.quotaMu.Unlock()
-	if want := time.Date(2026, 9, 26, 0, 0, 0, 0, time.UTC); !until.Equal(want) {
-		t.Fatalf("paused until %s, want %s", until, want)
-	}
 }
 
 // TestLastRequestOfTheDayPausesPreemptively uses the quota headers on a
 // successful answer, so the request after the last one is never sent.
 func TestLastRequestOfTheDayPausesPreemptively(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		reset := time.Now().Add(time.Hour)
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			headers := make(http.Header)
+			headers.Set("X-RateLimit-Limit", "1000")
+			headers.Set("X-RateLimit-Remaining", "0")
+			headers.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+			return mockResponse{
+				headers: headers,
+				body:    movieBody("tt0073195", 578, 8.1),
+			}
+		})
+		client := transport.client("test-key")
 
-	clock := &fakeClock{now: time.Date(2026, 9, 25, 23, 0, 0, 0, time.UTC)}
-	reset := time.Date(2026, 9, 26, 0, 0, 0, 0, time.UTC)
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		w.Header().Set("X-RateLimit-Limit", "1000")
-		w.Header().Set("X-RateLimit-Remaining", "0")
-		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
-		_, _ = io.WriteString(w, movieBody("tt0073195", 578, 8.1))
+		if result := lookupOne(t, client); resultIMDB(result) != 8.1 {
+			t.Fatalf("last request of the day got %+v, want its answer", result)
+		}
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want none after the quota ran out", got)
+		}
+
+		time.Sleep(time.Hour + time.Second)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests, want requests to resume after the reset", got)
+		}
 	})
-	client := api.client(0)
-	client.now = clock.Now
-
-	if response := fetchOne(t, client); imdbRating(response) != 8.1 {
-		t.Fatalf("last request of the day got %+v, want its answer", response)
-	}
-	fetchOne(t, client)
-	if got := len(api.seen()); got != 1 {
-		t.Fatalf("made %d requests, want none after the quota ran out", got)
-	}
-
-	clock.Advance(time.Hour + time.Second)
-	fetchOne(t, client)
-	if got := len(api.seen()); got != 2 {
-		t.Fatalf("made %d requests, want requests to resume after the reset", got)
-	}
 }
 
 // TestNewAPIKeyLiftsThePause: the quota belongs to the account, so pasting a
 // different key must not inherit the old key's pause.
 func TestNewAPIKeyLiftsThePause(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.apiKey == "test-key" {
+				return mockResponse{
+					status:  http.StatusTooManyRequests,
+					headers: http.Header{"Retry-After": []string{"3600"}},
+				}
+			}
+			return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		w.Header().Set("Retry-After", "3600")
-		w.WriteHeader(http.StatusTooManyRequests)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want 1", got)
+		}
+
+		// Re-saving the same key keeps the pause active.
+		client.SetAPIKey("test-key")
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("re-saving the same key lifted the pause (%d requests)", got)
+		}
+
+		// A different key lifts the pause immediately.
+		client.SetAPIKey("another-key")
+		if result := lookupOne(t, client); resultIMDB(result) != 8.1 {
+			t.Fatalf("new key got %+v, want immediate answer", result)
+		}
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests, want 2 after key change", got)
+		}
 	})
-	client := api.client(0)
-
-	fetchOne(t, client)
-	if !client.coolingDown() {
-		t.Fatal("client is not paused after a 429")
-	}
-
-	client.SetAPIKey("test-key")
-	if !client.coolingDown() {
-		t.Fatal("re-saving the same key lifted the pause")
-	}
-	client.SetAPIKey("another-key")
-	if client.coolingDown() {
-		t.Fatal("a new key kept the old key's pause")
-	}
 }
 
 func TestPauseIsCappedAgainstBogusHeaders(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{
+				status:  http.StatusTooManyRequests,
+				headers: http.Header{"Retry-After": []string{"99999999"}},
+			}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		w.Header().Set("Retry-After", "99999999")
-		w.WriteHeader(http.StatusTooManyRequests)
+		lookupOne(t, client)
+
+		// Still paused just before maxCooldown.
+		time.Sleep(maxCooldown - time.Minute)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests before cap expired, want 1", got)
+		}
+
+		// Resumes once maxCooldown passes, ignoring the 3-year Retry-After.
+		time.Sleep(2 * time.Minute)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests after maxCooldown, want 2", got)
+		}
 	})
-	clock := &fakeClock{now: time.Date(2026, 9, 25, 12, 0, 0, 0, time.UTC)}
-	client := api.client(0)
-	client.now = clock.Now
-
-	fetchOne(t, client)
-
-	client.quotaMu.Lock()
-	until := client.cooldownUntil
-	client.quotaMu.Unlock()
-	if limit := clock.Now().Add(maxCooldown); until.After(limit) {
-		t.Fatalf("paused until %s, want at most %s", until, limit)
-	}
 }
 
-func TestRedactRemovesTheAPIKey(t *testing.T) {
+func TestTransportErrorRedactsAPIKey(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{err: errors.New(`timeout contacting endpoint`)}
+		})
+		client := transport.client("super-secret-key")
 
-	tests := map[string]string{
-		`Get "https://api.mdblist.com/imdb/movie/tt1?apikey=secret&append_to_response=keyword": timeout`: `Get "https://api.mdblist.com/imdb/movie/tt1?apikey=REDACTED&append_to_response=keyword": timeout`,
-		`Post "https://api.mdblist.com/imdb/movie/?apikey=secret": EOF`:                                  `Post "https://api.mdblist.com/imdb/movie/?apikey=REDACTED": EOF`,
-		`dial tcp: connection refused`: `dial tcp: connection refused`,
-	}
-	for input, want := range tests {
-		if got := redact(input); got != want {
-			t.Fatalf("redact(%q) = %q, want %q", input, got, want)
+		_, err := client.GetMetadata(context.Background(), Request{
+			ExternalIDs: map[string]string{"imdb": "tt0073195"},
+			ContentType: "movie",
+		})
+		synctest.Wait()
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
 		}
-	}
+		if strings.Contains(err.Error(), "super-secret-key") {
+			t.Fatalf("error leaked API key: %v", err)
+		}
+		if !strings.Contains(err.Error(), "apikey=REDACTED") {
+			t.Fatalf("error = %v, want apikey=REDACTED", err)
+		}
+	})
 }
 
 // TestInBandQuotaErrorOnASingleLookupPauses covers the 200 error body on the
 // single-title route.
 func TestInBandQuotaErrorOnASingleLookupPauses(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusOK, `{"error":"API request limit reached"}`)
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		_, _ = io.WriteString(w, `{"error":"API request limit reached"}`)
+		lookupOne(t, client)
+		lookupOne(t, client)
+
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want none after the in-band quota error", got)
+		}
 	})
-	client := api.client(0)
-
-	fetchOne(t, client)
-	fetchOne(t, client)
-
-	if got := len(api.seen()); got != 1 {
-		t.Fatalf("made %d requests, want none after the in-band quota error", got)
-	}
 }
 
 func TestRetryAfterAcceptsAnHTTPDate(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		resume := time.Now().UTC().Add(2 * time.Hour)
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			headers := make(http.Header)
+			headers.Set("Retry-After", resume.Format(http.TimeFormat))
+			return mockResponse{
+				status:  http.StatusTooManyRequests,
+				headers: headers,
+				body:    `{"error":"API rate limit exceeded!"}`,
+			}
+		})
+		client := transport.client("test-key")
 
-	clock := &fakeClock{now: time.Date(2026, 9, 25, 12, 0, 0, 0, time.UTC)}
-	resume := clock.Now().Add(2 * time.Hour)
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		w.Header().Set("Retry-After", resume.Format(http.TimeFormat))
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"error":"API rate limit exceeded!"}`)
+		lookupOne(t, client)
+
+		// Still paused before the HTTP date.
+		time.Sleep(time.Hour + 58*time.Minute)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests before HTTP-date Retry-After, want 1", got)
+		}
+
+		// Resumes once the HTTP date passes.
+		time.Sleep(3 * time.Minute)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests after HTTP-date Retry-After, want 2", got)
+		}
 	})
-	client := api.client(0)
-	client.now = clock.Now
+}
 
-	fetchOne(t, client)
+// TestRateLimiterPacesConcurrentRoutes verifies that requests beyond the
+// client-side burst of three wait for the three-per-second rate limiter.
+func TestRateLimiterPacesConcurrentRoutes(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if strings.Contains(req.path, "/show/") {
+				return mockResponse{body: `{"type":"show","certification":"TV-MA"}`}
+			}
+			return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
+		})
+		client := transport.client("test-key")
 
-	client.quotaMu.Lock()
-	until := client.cooldownUntil
-	client.quotaMu.Unlock()
-	if !until.Equal(resume) {
-		t.Fatalf("paused until %s, want %s from the HTTP-date Retry-After", until, resume)
-	}
+		// Four distinct routes flush simultaneously after one batch window.
+		start := time.Now()
+		reqs := []Request{
+			{ExternalIDs: map[string]string{"imdb": "tt0073195"}, ContentType: "movie"},
+			{ExternalIDs: map[string]string{"tmdb": "578"}, ContentType: "movie"},
+			{ExternalIDs: map[string]string{"imdb": "tt0903747"}, ContentType: "series"},
+			{ExternalIDs: map[string]string{"tmdb": "1396"}, ContentType: "series"},
+		}
+		var wg sync.WaitGroup
+		for _, req := range reqs {
+			wg.Go(func() {
+				if _, err := client.GetMetadata(context.Background(), req); err != nil {
+					t.Errorf("GetMetadata(%+v) returned error: %v", req, err)
+				}
+			})
+		}
+		wg.Wait()
+		synctest.Wait()
+
+		seen := transport.seen()
+		if len(seen) != 4 {
+			t.Fatalf("made %d requests, want 4", len(seen))
+		}
+		// First three fire on the initial burst at +defaultBatchWindow; the
+		// fourth waits ~333ms for the next token at 3 req/s.
+		fourthDelay := seen[3].at.Sub(start) - defaultBatchWindow
+		if fourthDelay < 300*time.Millisecond {
+			t.Fatalf("fourth request waited %v past batch flush, want >= 300ms rate-limiter pacing", fourthDelay)
+		}
+	})
 }

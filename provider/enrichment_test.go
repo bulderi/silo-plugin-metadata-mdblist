@@ -1,10 +1,11 @@
 package provider
 
 import (
+	"context"
+	"net/http"
 	"reflect"
 	"testing"
-
-	"github.com/Silo-Server/silo-plugin-metadata-mdblist/metadata"
+	"testing/synctest"
 )
 
 // TestAudienceSourceSpellings pins every name MDBList has been seen to use for
@@ -22,7 +23,7 @@ func TestAudienceSourceSpellings(t *testing.T) {
 			if got, want := result.Ratings.RTAudience, float64(85); got != want {
 				t.Fatalf("RTAudience = %v, want %v", got, want)
 			}
-			if got, want := result.RatingSources[metadata.RatingSourceRTAudience], (metadata.RatingSource{Score: 85}); got != want {
+			if got, want := result.RatingSources[RatingSourceRTAudience], (RatingSource{Score: 85}); got != want {
 				t.Fatalf("RatingSources[rt_audience] = %+v, want %+v", got, want)
 			}
 		})
@@ -37,18 +38,18 @@ func TestRatingSourcesPinnedToJawsFixture(t *testing.T) {
 
 	result := resultFromResponse(decodeResponse(t, jawsFixture(t)), "movie")
 
-	want := map[string]metadata.RatingSource{
-		metadata.RatingSourceIMDB:     {Score: 81, Votes: 673852},
-		metadata.RatingSourceRTCritic: {Score: 97, Votes: 102},
-		metadata.RatingSourceTMDB:     {Score: 76, Votes: 10114},
+	want := map[string]RatingSource{
+		RatingSourceIMDB:     {Score: 81, Votes: 673852},
+		RatingSourceRTCritic: {Score: 97, Votes: 102},
+		RatingSourceTMDB:     {Score: 76, Votes: 10114},
 		// Letterboxd's 4.0 stars, which MDBList reports as value 8 of 10.
-		metadata.RatingSourceLetterboxd: {Score: 80, Votes: 876082},
-		metadata.RatingSourceMetacritic: {Score: 87, Votes: 21},
+		RatingSourceLetterboxd: {Score: 80, Votes: 876082},
+		RatingSourceMetacritic: {Score: 87, Votes: 21},
 		// Roger Ebert's 4 of 4 stars; the fixture has no score, so the
 		// pinned scale converts the value.
-		metadata.RatingSourceRogerEbert: {Score: 100},
+		RatingSourceRogerEbert: {Score: 100},
 		// The response's top-level aggregate.
-		metadata.RatingSourceMDBList: {Score: 86},
+		RatingSourceMDBList: {Score: 86},
 	}
 	if !reflect.DeepEqual(result.RatingSources, want) {
 		t.Fatalf("RatingSources = %+v, want %+v", result.RatingSources, want)
@@ -61,8 +62,8 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 	tests := []struct {
 		name     string
 		ratings  string
-		want     map[string]metadata.RatingSource
-		wantFlat metadata.Ratings
+		want     map[string]RatingSource
+		wantFlat Ratings
 	}{
 		{
 			// The audience score's "value" scale is unobserved (see
@@ -75,21 +76,26 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 			name: "a pinned scale converts a value without a score",
 			ratings: `[{"source":"tomatoes","value":91,"score":null},{"source":"tmdb","value":72},{"source":"imdb","value":6.4},` +
 				`{"source":"letterboxd","value":7.4,"score":null},{"source":"metacritic","value":66},{"source":"rogerebert","value":3.5}]`,
-			want: map[string]metadata.RatingSource{
-				metadata.RatingSourceRTCritic:   {Score: 91},
-				metadata.RatingSourceTMDB:       {Score: 72},
-				metadata.RatingSourceIMDB:       {Score: 64},
-				metadata.RatingSourceLetterboxd: {Score: 74},
-				metadata.RatingSourceMetacritic: {Score: 66},
-				metadata.RatingSourceRogerEbert: {Score: 87.5},
+			want: map[string]RatingSource{
+				RatingSourceRTCritic:   {Score: 91},
+				RatingSourceTMDB:       {Score: 72},
+				RatingSourceIMDB:       {Score: 64},
+				RatingSourceLetterboxd: {Score: 74},
+				RatingSourceMetacritic: {Score: 66},
+				RatingSourceRogerEbert: {Score: 87.5},
 			},
-			wantFlat: metadata.Ratings{IMDB: 6.4, TMDB: 7.2, RTCritic: 91},
+			wantFlat: Ratings{IMDB: 6.4, TMDB: 7.2, RTCritic: 91},
 		},
 		{
 			name: "a figure past the top of its scale is dropped rather than stored",
 			ratings: `[{"source":"imdb","value":10.5},{"source":"tmdb","value":120},` +
 				`{"source":"tomatoes","score":105},{"source":"audience","score":101}]`,
 			want: nil,
+		},
+		{
+			name:    "an out-of-range score drops the entry from both flat and per-source ratings",
+			ratings: `[{"source":"imdb","value":8.1,"score":105}]`,
+			want:    nil,
 		},
 		{
 			name:    "unknown sources are skipped",
@@ -110,12 +116,12 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 				`{"source":"letterboxd","value":8,"score":80},` +
 				`{"source":"rogerebert","value":4,"score":100},` +
 				`{"source":"mal","value":8.4,"score":84}]`,
-			want: map[string]metadata.RatingSource{
-				metadata.RatingSourceMetacritic:     {Score: 87},
-				metadata.RatingSourceMetacriticUser: {Score: 79},
-				metadata.RatingSourceLetterboxd:     {Score: 80},
-				metadata.RatingSourceRogerEbert:     {Score: 100},
-				metadata.RatingSourceMyAnimeList:    {Score: 84},
+			want: map[string]RatingSource{
+				RatingSourceMetacritic:     {Score: 87},
+				RatingSourceMetacriticUser: {Score: 79},
+				RatingSourceLetterboxd:     {Score: 80},
+				RatingSourceRogerEbert:     {Score: 100},
+				RatingSourceMyAnimeList:    {Score: 84},
 			},
 		},
 	}
@@ -133,6 +139,33 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGetMetadataMapsEveryRatingSource verifies rating-source normalization
+// through the public Client.GetMetadata seam.
+func TestGetMetadataMapsEveryRatingSource(t *testing.T) {
+	t.Parallel()
+	fixture := jawsFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusOK, fixture)
+		client := transport.client("test-key")
+
+		result, err := client.GetMetadata(context.Background(), Request{
+			ExternalIDs: map[string]string{"tmdb": "578"},
+			ContentType: "movie",
+		})
+		synctest.Wait()
+		if err != nil {
+			t.Fatalf("GetMetadata() returned error: %v", err)
+		}
+		wantFlat := Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97}
+		if result.Ratings != wantFlat {
+			t.Fatalf("Ratings = %+v, want %+v", result.Ratings, wantFlat)
+		}
+		if got, want := result.RatingSources[RatingSourceLetterboxd], (RatingSource{Score: 80, Votes: 876082}); got != want {
+			t.Fatalf("Letterboxd = %+v, want %+v", got, want)
+		}
+	})
 }
 
 func TestFillFieldsForAMovie(t *testing.T) {

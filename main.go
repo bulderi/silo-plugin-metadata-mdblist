@@ -15,7 +15,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
-	"github.com/Silo-Server/silo-plugin-metadata-mdblist/metadata"
 	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
@@ -50,8 +49,8 @@ func (s *metadataServer) Search(context.Context, *pluginv1.SearchMetadataRequest
 }
 
 func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetadataRequest) (*pluginv1.GetMetadataResponse, error) {
-	result, err := s.client.GetMetadata(ctx, metadata.MetadataRequest{
-		ProviderIDs: stringMapFromStruct(req.GetProviderIds()),
+	result, err := s.client.GetMetadata(ctx, provider.Request{
+		ExternalIDs: stringMapFromStruct(req.GetProviderIds()),
 		ContentType: req.GetItemType(),
 	})
 	if err != nil {
@@ -63,7 +62,11 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		return &pluginv1.GetMetadataResponse{}, nil
 	}
 
-	return &pluginv1.GetMetadataResponse{Item: metadataItemFromResult(result, req.GetItemType())}, nil
+	item, err := metadataItemFromResult(result, req.GetItemType())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "encode metadata item: %v", err)
+	}
+	return &pluginv1.GetMetadataResponse{Item: item}, nil
 }
 
 // lookupStatus maps a lookup failure to the gRPC status Silo reads it by. The
@@ -133,13 +136,11 @@ func main() {
 
 // newClient builds the MDBList client with a User-Agent naming this build.
 func newClient() *provider.Client {
-	client := provider.NewClient()
 	userAgent := "silo-plugin-metadata-mdblist"
 	if version != "" {
 		userAgent += "/" + version
 	}
-	client.SetUserAgent(userAgent)
-	return client
+	return provider.NewClient(provider.WithUserAgent(userAgent))
 }
 
 // apiKeyFromConfig reads the "account" config entry declared in
@@ -160,12 +161,20 @@ func apiKeyFromConfig(entries []*pluginv1.ConfigEntry) string {
 // provider never identifies an item, and anything it put there would be merged
 // into the item's durable identity set host side. Every other field is merged
 // fill-empty, so it only lands where the primary provider left a blank.
-func metadataItemFromResult(result *metadata.MetadataResult, itemType string) *pluginv1.MetadataItem {
+func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1.MetadataItem, error) {
+	ratings, err := ratingsStruct(result.Ratings, result.RatingSources)
+	if err != nil {
+		return nil, err
+	}
+	extra, err := metadataStruct(result)
+	if err != nil {
+		return nil, err
+	}
 	return &pluginv1.MetadataItem{
 		ItemType:         itemType,
 		ContentRating:    result.ContentRating,
-		Ratings:          ratingsStruct(result.Ratings, result.RatingSources),
-		Metadata:         metadataStruct(result),
+		Ratings:          ratings,
+		Metadata:         extra,
 		Year:             int32(result.Year),
 		ReleaseDate:      result.ReleaseDate,
 		FirstAirDate:     result.FirstAirDate,
@@ -173,7 +182,7 @@ func metadataItemFromResult(result *metadata.MetadataResult, itemType string) *p
 		OriginalLanguage: result.OriginalLanguage,
 		Genres:           result.Genres,
 		Status:           result.ShowStatus,
-	}
+	}, nil
 }
 
 // metadataStruct carries what MetadataItem has no typed field for, in the
@@ -181,9 +190,8 @@ func metadataItemFromResult(result *metadata.MetadataResult, itemType string) *p
 //
 // The Common Sense age advisory rides under "advisory_age" and
 // "advisory_source"; typed proto fields remain a later additive option. The
-// host also reads "keywords" from here, which this plugin never sends (see
-// resultFromResponse).
-func metadataStruct(result *metadata.MetadataResult) *structpb.Struct {
+// host also reads "keywords" from here, which this plugin never sends.
+func metadataStruct(result *provider.Result) (*structpb.Struct, error) {
 	values := make(map[string]any, 2)
 	if result.AdvisoryAge > 0 {
 		values["advisory_age"] = result.AdvisoryAge
@@ -204,19 +212,19 @@ func metadataStruct(result *metadata.MetadataResult) *structpb.Struct {
 // rating_sources. Hosts that predate per-source storage read only
 // number-valued keys and skip "sources", so it is safe to send to every host
 // version.
-func ratingsStruct(ratings metadata.Ratings, sources map[string]metadata.RatingSource) *structpb.Struct {
+func ratingsStruct(ratings provider.Ratings, sources map[string]provider.RatingSource) (*structpb.Struct, error) {
 	values := make(map[string]any, 5)
 	if ratings.IMDB > 0 {
-		values["imdb"] = ratings.IMDB
+		values[provider.RatingSourceIMDB] = ratings.IMDB
 	}
 	if ratings.TMDB > 0 {
-		values["tmdb"] = ratings.TMDB
+		values[provider.RatingSourceTMDB] = ratings.TMDB
 	}
 	if ratings.RTCritic > 0 {
-		values["rt_critic"] = ratings.RTCritic
+		values[provider.RatingSourceRTCritic] = ratings.RTCritic
 	}
 	if ratings.RTAudience > 0 {
-		values["rt_audience"] = ratings.RTAudience
+		values[provider.RatingSourceRTAudience] = ratings.RTAudience
 	}
 	if len(sources) > 0 {
 		perSource := make(map[string]any, len(sources))
@@ -232,10 +240,8 @@ func ratingsStruct(ratings metadata.Ratings, sources map[string]metadata.RatingS
 	return structFromMap(values)
 }
 
-// stringMapFromStruct reads the external IDs the primary provider resolved.
-// Keys are normalised because the plugin only ever looks two of them up by
-// name, and a host or third-party client that sent "IMDB" should not silently
-// park the provider.
+// stringMapFromStruct extracts string-valued external IDs from the wire Struct.
+// Key normalization lives in provider.Client.GetMetadata.
 func stringMapFromStruct(value *structpb.Struct) map[string]string {
 	result := make(map[string]string)
 	if value == nil {
@@ -246,18 +252,14 @@ func stringMapFromStruct(value *structpb.Struct) map[string]string {
 		if !ok || text == "" {
 			continue
 		}
-		result[strings.ToLower(strings.TrimSpace(key))] = text
+		result[key] = text
 	}
 	return result
 }
 
-func structFromMap(value map[string]any) *structpb.Struct {
+func structFromMap(value map[string]any) (*structpb.Struct, error) {
 	if len(value) == 0 {
-		return nil
+		return nil, nil
 	}
-	result, err := structpb.NewStruct(value)
-	if err != nil {
-		return nil
-	}
-	return result
+	return structpb.NewStruct(value)
 }

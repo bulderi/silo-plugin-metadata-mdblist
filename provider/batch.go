@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -84,27 +85,22 @@ const (
 
 // enqueue adds a lookup to its route's queue and returns the channel its
 // answer arrives on. Every channel receives exactly one value.
-func (c *Client) enqueue(key batchKey, mediaID string) <-chan lookupResult {
+func (c *Client) enqueue(key batchKey, externalID string) <-chan lookupResult {
 	answer := make(chan lookupResult, 1)
 
 	c.batchMu.Lock()
 	defer c.batchMu.Unlock()
 
-	if c.batchWindow <= 0 {
-		go c.run(key, []string{mediaID}, map[string][]chan lookupResult{mediaID: {answer}})
-		return answer
-	}
-
 	queue := c.queues[key]
 	if queue == nil {
 		queue = &batchQueue{waiters: make(map[string][]chan lookupResult)}
 		c.queues[key] = queue
-		queue.timer = time.AfterFunc(c.batchWindow, func() { c.flush(key, queue) })
+		queue.timer = time.AfterFunc(defaultBatchWindow, func() { c.flush(key, queue) })
 	}
-	if _, queued := queue.waiters[mediaID]; !queued {
-		queue.ids = append(queue.ids, mediaID)
+	if _, queued := queue.waiters[externalID]; !queued {
+		queue.ids = append(queue.ids, externalID)
 	}
-	queue.waiters[mediaID] = append(queue.waiters[mediaID], answer)
+	queue.waiters[externalID] = append(queue.waiters[externalID], answer)
 
 	if len(queue.ids) >= c.batchLimitLocked(key) {
 		// Full: send now rather than waiting out the window.
@@ -204,9 +200,12 @@ func (c *Client) resolve(ctx context.Context, key batchKey, ids []string) (resul
 // fetchBatch sends one batch request. err is set exactly when the outcome is
 // batchFailed.
 func (c *Client) fetchBatch(ctx context.Context, key batchKey, ids []string) (map[string]lookupResult, batchOutcome, error) {
-	apiKey, baseURL, _ := c.snapshot()
+	apiKey := c.currentAPIKey()
+	if apiKey == "" {
+		return nil, batchFailed, ErrNotConfigured
+	}
 	endpoint := fmt.Sprintf("%s/%s/%s/?apikey=%s",
-		baseURL,
+		defaultBaseURL,
 		url.PathEscape(key.idProvider),
 		url.PathEscape(key.mediaType),
 		url.QueryEscape(apiKey),
@@ -244,14 +243,15 @@ func (c *Client) fetchBatch(ctx context.Context, key batchKey, ids []string) (ma
 	var elements []json.RawMessage
 	if err := json.Unmarshal(body, &elements); err != nil {
 		// Not the documented array. MDBList reports some failures, the
-		// daily quota among them, as a 200 error object; that is not a size
-		// problem, and splitting it would spend requests for nothing.
+		// daily quota among them, as a 200 error object; any other non-array
+		// 200 body (such as an upstream HTML error page) is an outage, not a
+		// batch-size refusal, so splitting it would spend requests for nothing.
 		var envelope mediaResponse
 		if json.Unmarshal(body, &envelope) == nil && envelope.Error != "" {
 			return nil, batchFailed, c.noteInBandError(envelope.Error, ErrUnavailable)
 		}
-		log.Printf("mdblist: unexpected answer to %s: %v; retrying in smaller requests", label, err)
-		return nil, batchRejected, nil
+		log.Printf("mdblist: unexpected answer to %s: %v", label, err)
+		return nil, batchFailed, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 
 	requested := make(map[string]bool, len(ids))
@@ -259,6 +259,7 @@ func (c *Client) fetchBatch(ctx context.Context, key batchKey, ids []string) (ma
 		requested[id] = true
 	}
 
+	var unattributableErr error
 	answers := make(map[string]lookupResult, len(ids))
 	unmatched := 0
 	for _, element := range elements {
@@ -268,13 +269,26 @@ func (c *Client) fetchBatch(ctx context.Context, key batchKey, ids []string) (ma
 		}
 		decoded, err := decodeMedia(element, label)
 		if err != nil {
+			log.Printf("mdblist: decode element in %s: %v", label, err)
 			unmatched++
 			continue
 		}
-		if decoded.Error != "" || (decoded.Response != nil && !*decoded.Response) {
+		id := answeredID(key, decoded)
+		if decoded.Error != "" {
+			err := c.noteInBandError(decoded.Error, ErrUnusableAnswer)
+			if requested[id] {
+				answers[id] = lookupResult{err: err}
+			} else if unattributableErr == nil || errors.Is(err, ErrQuotaExhausted) {
+				unattributableErr = err
+			}
 			continue
 		}
-		id := answeredID(key, decoded)
+		if decoded.Response != nil && !*decoded.Response {
+			if requested[id] {
+				answers[id] = lookupResult{}
+			}
+			continue
+		}
 		if !requested[id] {
 			// An answer that cannot be tied to a requested ID is dropped:
 			// attaching it by position would risk another title's ratings.
@@ -283,7 +297,14 @@ func (c *Client) fetchBatch(ctx context.Context, key batchKey, ids []string) (ma
 		}
 		answers[id] = lookupResult{response: decoded}
 	}
-
+	if unattributableErr != nil {
+		for _, id := range ids {
+			if _, ok := answers[id]; !ok {
+				answers[id] = lookupResult{err: unattributableErr}
+			}
+		}
+		return answers, batchAnswered, nil
+	}
 	if unmatched > 0 {
 		// A dropped answer may belong to any unanswered ID, so those are
 		// asked singly instead of being recorded as unknown titles.
@@ -328,7 +349,7 @@ func answeredID(key batchKey, response *mediaResponse) string {
 }
 
 func (c *Client) batchLimitLocked(key batchKey) int {
-	if limit, ok := c.batchLimits[key]; ok && c.now().Before(limit.until) {
+	if limit, ok := c.batchLimits[key]; ok && time.Now().Before(limit.until) {
 		return limit.size
 	}
 	return maxBatchSize
@@ -341,7 +362,7 @@ func (c *Client) lowerBatchLimit(key batchKey, limit int) {
 	c.batchMu.Lock()
 	defer c.batchMu.Unlock()
 	if limit < c.batchLimitLocked(key) {
-		c.batchLimits[key] = learnedLimit{size: limit, until: c.now().Add(batchLimitTTL)}
+		c.batchLimits[key] = learnedLimit{size: limit, until: time.Now().Add(batchLimitTTL)}
 		log.Printf("mdblist: batch limit for %s/%s lowered to %d", key.idProvider, key.mediaType, limit)
 	}
 }

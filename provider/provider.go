@@ -7,8 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/Silo-Server/silo-plugin-metadata-mdblist/metadata"
 )
 
 // GetMetadata enriches an item another provider already identified.
@@ -18,20 +16,20 @@ import (
 // say. It returns an error, wrapping one of the sentinels in errors.go, when
 // MDBList could not answer: no key, a rejected key, a spent quota, an outage,
 // or an unusable answer; and when the caller's context ends.
-func (c *Client) GetMetadata(ctx context.Context, req metadata.MetadataRequest) (*metadata.MetadataResult, error) {
+func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) {
 	mediaType, ok := mdblistMediaType(req.ContentType)
 	if !ok {
 		return nil, nil
 	}
 
-	idProvider, mediaID, ok := lookupID(req.ProviderIDs)
+	idProvider, externalID, ok := lookupID(req.ExternalIDs)
 	if !ok {
 		// Nothing upstream resolved. This plugin never searches, so there is
 		// no fallback path from here.
 		return nil, nil
 	}
 
-	response, err := c.FetchMedia(ctx, idProvider, mediaType, mediaID)
+	response, err := c.fetchMedia(ctx, idProvider, mediaType, externalID)
 	if err != nil {
 		return nil, err
 	}
@@ -46,14 +44,35 @@ func (c *Client) GetMetadata(ctx context.Context, req metadata.MetadataRequest) 
 // MDBList's batch endpoint types its IDs as integers: a TMDB ID matches that
 // contract, while sending IMDb's tt-prefixed strings relies on behavior the
 // schema does not promise. Both routes answer the single-title lookup alike.
-func lookupID(providerIDs map[string]string) (idProvider, mediaID string, ok bool) {
-	if tmdbID := normalizeTMDbID(providerIDs["tmdb"]); tmdbID != "" {
+// Keys are matched case- and whitespace-insensitively so callers do not have to
+// normalize map keys before calling GetMetadata.
+func lookupID(externalIDs map[string]string) (idProvider, externalID string, ok bool) {
+	if tmdbID := findExternalID(externalIDs, "tmdb", normalizeTMDbID); tmdbID != "" {
 		return "tmdb", tmdbID, true
 	}
-	if imdbID := normalizeIMDbID(providerIDs["imdb"]); imdbID != "" {
+	if imdbID := findExternalID(externalIDs, "imdb", normalizeIMDbID); imdbID != "" {
 		return "imdb", imdbID, true
 	}
 	return "", "", false
+}
+
+func findExternalID(externalIDs map[string]string, target string, normalize func(string) string) string {
+	if id := normalize(externalIDs[target]); id != "" {
+		return id
+	}
+	var keys []string
+	for key := range externalIDs {
+		if strings.ToLower(strings.TrimSpace(key)) == target {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if id := normalize(externalIDs[key]); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 func normalizeIMDbID(value string) string {
@@ -114,12 +133,12 @@ func mdblistMediaType(itemType string) (string, bool) {
 // mediaType is the route the lookup used ("movie" or "show"). A body that
 // answers with the other type means the external ID resolved to a different
 // kind of title, so nothing from it is safe to attach.
-func resultFromResponse(response *mediaResponse, mediaType string) *metadata.MetadataResult {
+func resultFromResponse(response *mediaResponse, mediaType string) *Result {
 	if responseType := strings.ToLower(strings.TrimSpace(response.Type)); responseType != "" && responseType != mediaType {
 		return nil
 	}
 
-	result := &metadata.MetadataResult{
+	result := &Result{
 		ContentRating:    strings.TrimSpace(response.Certification),
 		OriginalLanguage: strings.ToLower(strings.TrimSpace(response.Language)),
 		Genres:           cleanLabels(response.Genres),
@@ -141,14 +160,13 @@ func resultFromResponse(response *mediaResponse, mediaType string) *metadata.Met
 		}
 	}
 
-	applyRatings(&result.Ratings, response.Ratings)
-	result.RatingSources = ratingSources(response)
+	result.Ratings, result.RatingSources = extractRatings(response)
 
 	if response.AgeRating != nil && *response.AgeRating > 0 {
 		result.AdvisoryAge = *response.AgeRating
-		result.AdvisorySource = metadata.AdvisorySourceMDBList
+		result.AdvisorySource = AdvisorySourceMDBList
 		if response.Commonsense {
-			result.AdvisorySource = metadata.AdvisorySourceCommonSense
+			result.AdvisorySource = AdvisorySourceCommonSense
 		}
 	}
 
@@ -183,154 +201,140 @@ func cleanLabels(values []string) []string {
 	return labels
 }
 
-// audienceSources are the names MDBList uses for the Rotten Tomatoes audience
-// score. The legacy mdblist.com/api host says "tomatoesaudience" (Silo-Server
-// #694), third-party clients of api.mdblist.com read "popcorn", and the API's
-// own ratings endpoint calls the source "audience". No captured response pins
-// which one this endpoint sends, so all three are accepted.
-var audienceSources = map[string]bool{
-	"audience":         true,
-	"popcorn":          true,
-	"tomatoesaudience": true,
+// ratingSpec defines how one MDBList rating source maps onto Silo's canonical
+// RatingSource key, optional 0-100 fallback scale, and optional flat Ratings
+// column. All rating-source knowledge lives in ratingSpecs below.
+//
+// Each entry in MDBList's response carries "value" (on the source's own scale)
+// and "score" (normalised to 0-100). Because "value" scales vary across sources
+// (imdb 8.1/10, tmdb 76/100, letterboxd 8/10, rogerebert 4/4), "score" is the
+// primary input and "value" is used only when valueScale is pinned to
+// testdata/movie_jaws.json. A source with valueScale == 0 (Rotten Tomatoes
+// audience, Metacritic users, MyAnimeList) requires "score".
+//
+// Trakt's rating is omitted: Trakt has blocked MDBList's API access, so its
+// figure is stale or missing, and Silo keeps at most eight declared sources per
+// capability.
+type parsedRating struct {
+	score float64 // normalized 0-100
+	value float64 // positive native value, or 0 when absent
 }
 
-// applyRatings fills Silo's four rating columns. This is the one conversion in
-// the plugin that corrupts data silently when it is wrong, so every case below
-// is pinned to testdata/movie_jaws.json by TestRatingsPinnedToJawsFixture.
-//
-// Each entry carries both "value", on the source's own scale, and "score",
-// MDBList's normalisation. Only "score" has a fixed scale: every non-null score
-// in the fixture is out of 100 (imdb 81, tomatoes 97, tmdb 76), while "value"
-// varies by source (imdb 8.1 of 10, tmdb 76 of 100, tomatoes 97 of 100). So
-// "score" is the input, and "value" is only a fallback where the fixture pins
-// its scale. A figure past the top of its scale means the scale guess is wrong
-// for this title, so it is skipped, as ratingSources skips it.
-//
-// ratingSources reports these same four sources on the common 0-100 scale, plus
-// MDBList's own score. The plugin uses no other source MDBList aggregates.
-func applyRatings(ratings *metadata.Ratings, entries []ratingEntry) {
-	for _, entry := range entries {
-		value, hasValue := positive(entry.Value)
-		score, hasScore := positive(entry.Score)
+type ratingSpec struct {
+	key        string
+	aliases    []string
+	valueScale float64
+	applyFlat  func(ratings *Ratings, parsed parsedRating)
+}
 
-		source := strings.ToLower(strings.TrimSpace(entry.Source))
-		switch {
-		case source == "imdb":
-			// Fixture: value 8.1, score 81 -> rating_imdb 8.1 (0-10). Value
-			// leads here because it keeps the decimal score rounds away.
-			switch {
-			case hasValue && value <= 10:
-				ratings.IMDB = value
-			case hasScore && score <= 100:
-				ratings.IMDB = score / 10
+var ratingSpecs = []ratingSpec{
+	{
+		key:        RatingSourceIMDB,
+		aliases:    []string{"imdb"},
+		valueScale: 10, // fixture: value 8.1 -> score 81
+		applyFlat: func(r *Ratings, p parsedRating) {
+			// Value leads for the flat column because it keeps the decimal
+			// MDBList's integer score rounds away (e.g. value 8.1, score 81).
+			if p.value > 0 && p.value <= 10 {
+				r.IMDB = p.value
+				return
 			}
-		case source == "tmdb":
-			// Fixture: value 76, score 76 -> rating_tmdb 7.6 (0-10).
-			switch {
-			case hasScore && score <= 100:
-				ratings.TMDB = score / 10
-			case hasValue && value <= 100:
-				ratings.TMDB = value / 10
-			}
-		case source == "tomatoes":
-			// Rotten Tomatoes critic score. Fixture: value 97, score 97 ->
-			// rating_rt_critic 97 (integer 0-100).
-			switch {
-			case hasScore && score <= 100:
-				ratings.RTCritic = math.Round(score)
-			case hasValue && value <= 100:
-				ratings.RTCritic = math.Round(value)
-			}
-		case audienceSources[source]:
-			// Rotten Tomatoes audience score -> rating_rt_audience (0-100).
-			// No captured response contains an audience entry, so unlike the
-			// three above, its "value" scale is unobserved. Score is used on
-			// its own: if MDBList ever put a 0-5 star figure in "value", as it
-			// does for some sources the plugin does not report, reading
-			// "value" would write 5 into a column whose real answer is 90.
-			if hasScore && score <= 100 {
-				ratings.RTAudience = math.Round(score)
-			}
+			r.IMDB = p.score / 10
+		},
+	},
+	{
+		key:        RatingSourceTMDB,
+		aliases:    []string{"tmdb"},
+		valueScale: 1, // fixture: value 76 -> score 76 -> flat 7.6
+		applyFlat:  func(r *Ratings, p parsedRating) { r.TMDB = p.score / 10 },
+	},
+	{
+		key:        RatingSourceRTCritic,
+		aliases:    []string{"tomatoes"},
+		valueScale: 1, // fixture: value 97 -> score 97 -> flat 97
+		applyFlat:  func(r *Ratings, p parsedRating) { r.RTCritic = math.Round(p.score) },
+	},
+	{
+		// MDBList spells the Rotten Tomatoes audience score three ways across
+		// endpoints; its native "value" scale is unobserved so score is required.
+		key:       RatingSourceRTAudience,
+		aliases:   []string{"audience", "popcorn", "tomatoesaudience"},
+		applyFlat: func(r *Ratings, p parsedRating) { r.RTAudience = math.Round(p.score) },
+	},
+	{
+		key:        RatingSourceLetterboxd,
+		aliases:    []string{"letterboxd"},
+		valueScale: 10, // fixture: value 8 (doubled 5-star scale) -> score 80
+	},
+	{
+		key:        RatingSourceMetacritic,
+		aliases:    []string{"metacritic"},
+		valueScale: 1, // fixture: value 87 -> score 87
+	},
+	{
+		key:     RatingSourceMetacriticUser,
+		aliases: []string{"metacriticuser"},
+	},
+	{
+		key:        RatingSourceRogerEbert,
+		aliases:    []string{"rogerebert"},
+		valueScale: 25, // fixture: value 4 (out of 4 stars, no score) -> score 100
+	},
+	{
+		key:     RatingSourceMyAnimeList,
+		aliases: []string{"myanimelist", "mal"},
+	},
+}
+
+var ratingSpecsByAlias = func() map[string]*ratingSpec {
+	byAlias := make(map[string]*ratingSpec, len(ratingSpecs))
+	for i := range ratingSpecs {
+		spec := &ratingSpecs[i]
+		for _, alias := range spec.aliases {
+			byAlias[alias] = spec
 		}
 	}
-}
+	return byAlias
+}()
 
-// valueScales converts a source's own-scale "value" to 0-100 when "score" is
-// null. Only scales the Jaws fixture pins are listed; a source missing here
-// (the Rotten Tomatoes audience score, Metacritic's user score, MyAnimeList) is
-// used only when MDBList supplied a score.
-//
-//	imdb        8.1 -> 81   (out of 10)
-//	tmdb, tomatoes, metacritic: value equals score (out of 100)
-//	letterboxd  8   -> 80   (MDBList doubles Letterboxd's 5 stars to 10)
-//	rogerebert  4   -> 100  (out of 4 stars; the fixture has no score)
-var valueScales = map[string]float64{
-	metadata.RatingSourceIMDB:       10,
-	metadata.RatingSourceTMDB:       1,
-	metadata.RatingSourceRTCritic:   1,
-	metadata.RatingSourceMetacritic: 1,
-	metadata.RatingSourceLetterboxd: 10,
-	metadata.RatingSourceRogerEbert: 25,
-}
-
-// ratingSourceNames maps the MDBList sources the plugin reports onto Silo's
-// keys. This unofficial build keeps every rating MDBList aggregates, so Silo
-// stores as much as it can; the manifest declares each one, Letterboxd first,
-// and an administrator decides which a title page shows. Trakt's rating is
-// left out: Trakt has blocked MDBList's API access, so MDBList's figure is
-// stale or missing, and Silo keeps at most eight declared sources per
-// capability.
-var ratingSourceNames = map[string]string{
-	"imdb":             metadata.RatingSourceIMDB,
-	"tmdb":             metadata.RatingSourceTMDB,
-	"tomatoes":         metadata.RatingSourceRTCritic,
-	"audience":         metadata.RatingSourceRTAudience,
-	"popcorn":          metadata.RatingSourceRTAudience,
-	"tomatoesaudience": metadata.RatingSourceRTAudience,
-	"letterboxd":       metadata.RatingSourceLetterboxd,
-	"metacritic":       metadata.RatingSourceMetacritic,
-	"metacriticuser":   metadata.RatingSourceMetacriticUser,
-	"rogerebert":       metadata.RatingSourceRogerEbert,
-	"myanimelist":      metadata.RatingSourceMyAnimeList,
-	"mal":              metadata.RatingSourceMyAnimeList,
-}
-
-// RatingSourceKeys lists, sorted, every key ratingSources can report: the
-// values of ratingSourceNames plus MDBList's own score. The manifest must
-// declare each of them except imdb and tmdb, which Silo names itself.
+// RatingSourceKeys lists, sorted, every key extractRatings can report: the
+// canonical keys in ratingSpecs plus MDBList's own aggregate score. The
+// manifest must declare each of them except imdb and tmdb, which Silo names
+// itself.
 func RatingSourceKeys() []string {
-	keys := []string{metadata.RatingSourceMDBList}
-	for _, key := range ratingSourceNames {
-		if !slices.Contains(keys, key) {
-			keys = append(keys, key)
-		}
+	keys := make([]string, 0, len(ratingSpecs)+1)
+	keys = append(keys, RatingSourceMDBList)
+	for _, spec := range ratingSpecs {
+		keys = append(keys, spec.key)
 	}
 	slices.Sort(keys)
 	return keys
 }
 
-// ratingSources reports the sources in ratingSourceNames on the common 0-100
-// scale, plus MDBList's own aggregate score. Any other source, and an unrated
-// one, is skipped.
-func ratingSources(response *mediaResponse) map[string]metadata.RatingSource {
-	sources := make(map[string]metadata.RatingSource)
+// extractRatings populates Silo's four flat rating columns and the per-source
+// 0-100 ratings map in a single pass over response.Ratings, plus MDBList's
+// top-level aggregate score. Unrecognized, unrated, and out-of-range entries
+// are skipped from both outputs.
+func extractRatings(response *mediaResponse) (Ratings, map[string]RatingSource) {
+	var ratings Ratings
+	sources := make(map[string]RatingSource)
+
 	for _, entry := range response.Ratings {
-		name, ok := ratingSourceNames[strings.ToLower(strings.TrimSpace(entry.Source))]
-		if !ok {
+		spec := ratingSpecsByAlias[strings.ToLower(strings.TrimSpace(entry.Source))]
+		if spec == nil {
 			continue
 		}
 
+		value, hasValue := positive(entry.Value)
 		score, hasScore := positive(entry.Score)
 		if !hasScore {
-			value, hasValue := positive(entry.Value)
-			scale, pinned := valueScales[name]
-			if !hasValue || !pinned {
+			if !hasValue || spec.valueScale == 0 {
 				continue
 			}
-			score = value * scale
+			score = value * spec.valueScale
 		}
 		if score > 100 {
-			// A value that converts past 100 means the scale guess is wrong
+			// A figure past the top of its scale means the scale guess is wrong
 			// for this title; storing it would be worse than storing nothing.
 			continue
 		}
@@ -339,17 +343,20 @@ func ratingSources(response *mediaResponse) map[string]metadata.RatingSource {
 		if count, ok := positive(entry.Votes); ok {
 			votes = int64(count)
 		}
-		sources[name] = metadata.RatingSource{Score: math.Round(score*10) / 10, Votes: votes}
+		sources[spec.key] = RatingSource{Score: math.Round(score*10) / 10, Votes: votes}
+		if spec.applyFlat != nil {
+			spec.applyFlat(&ratings, parsedRating{score: score, value: value})
+		}
 	}
 
 	if score, ok := positive(response.Score); ok && score <= 100 {
-		sources[metadata.RatingSourceMDBList] = metadata.RatingSource{Score: math.Round(score*10) / 10}
+		sources[RatingSourceMDBList] = RatingSource{Score: math.Round(score*10) / 10}
 	}
 
 	if len(sources) == 0 {
-		return nil
+		return ratings, nil
 	}
-	return sources
+	return ratings, sources
 }
 
 // positive reports a rating figure MDBList actually supplied.

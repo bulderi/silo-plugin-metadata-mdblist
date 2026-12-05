@@ -17,7 +17,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// defaultBaseURL is the MDBList API root. Tests override it with SetBaseURL.
+// defaultBaseURL is the MDBList API root.
 const defaultBaseURL = "https://api.mdblist.com"
 
 // defaultUserAgent identifies the plugin to MDBList, which sits behind
@@ -40,6 +40,28 @@ const (
 	maxCooldown = 25 * time.Hour
 )
 
+// Option configures a Client at construction.
+type Option func(*Client)
+
+// WithTransport sets the HTTP transport used to reach MDBList. Production uses
+// http.DefaultTransport; tests inject an in-memory RoundTripper.
+func WithTransport(transport http.RoundTripper) Option {
+	return func(c *Client) {
+		if transport != nil {
+			c.httpClient.Transport = transport
+		}
+	}
+}
+
+// WithUserAgent sets the User-Agent sent with every request.
+func WithUserAgent(userAgent string) Option {
+	return func(c *Client) {
+		if userAgent = strings.TrimSpace(userAgent); userAgent != "" {
+			c.userAgent = userAgent
+		}
+	}
+}
+
 // Client fetches titles from MDBList.
 //
 // A title MDBList does not know resolves to (nil, nil). Every other failure —
@@ -54,12 +76,10 @@ const (
 type Client struct {
 	httpClient *http.Client
 	limiter    *rate.Limiter
-	now        func() time.Time
+	userAgent  string
 
-	mu        sync.RWMutex
-	apiKey    string
-	baseURL   string
-	userAgent string
+	mu     sync.RWMutex
+	apiKey string
 
 	// cooldownUntil parks the client after MDBList says the quota is spent,
 	// so the rest of a library scan costs no requests until it resets.
@@ -67,31 +87,34 @@ type Client struct {
 	cooldownUntil time.Time
 
 	batchMu     sync.Mutex
-	batchWindow time.Duration
 	queues      map[batchKey]*batchQueue
 	batchLimits map[batchKey]learnedLimit
 }
 
 // NewClient builds a client with no API key; Configure supplies one later.
-func NewClient() *Client {
-	return &Client{
+func NewClient(opts ...Option) *Client {
+	c := &Client{
 		httpClient: &http.Client{Timeout: defaultTimeout},
 		// MDBList allows 1000 reads per fixed five-minute window on every
 		// tier, on top of the daily quota: 3.33 a second. Three a second with
 		// a burst of three stays under it however the window boundaries fall.
 		limiter:     rate.NewLimiter(3, 3),
-		now:         time.Now,
-		baseURL:     defaultBaseURL,
 		userAgent:   defaultUserAgent,
-		batchWindow: defaultBatchWindow,
 		queues:      make(map[batchKey]*batchQueue),
 		batchLimits: make(map[batchKey]learnedLimit),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }
 
 // SetAPIKey replaces the key in place. Safe to call while requests are in
 // flight; an empty key parks the client until one is configured. A new key
-// also lifts any quota pause, since the quota belongs to the account.
+// resets both any quota pause and any lowered batch limits, since both belong
+// to the account.
 func (c *Client) SetAPIKey(apiKey string) {
 	apiKey = strings.TrimSpace(apiKey)
 
@@ -104,56 +127,31 @@ func (c *Client) SetAPIKey(apiKey string) {
 		c.quotaMu.Lock()
 		c.cooldownUntil = time.Time{}
 		c.quotaMu.Unlock()
+
+		c.batchMu.Lock()
+		clear(c.batchLimits)
+		c.batchMu.Unlock()
 	}
 }
 
-// SetBaseURL overrides the API root. Used by tests.
-func (c *Client) SetBaseURL(baseURL string) {
-	c.mu.Lock()
-	c.baseURL = baseURL
-	c.mu.Unlock()
-}
-
-// SetUserAgent sets the User-Agent sent with every request.
-func (c *Client) SetUserAgent(userAgent string) {
-	userAgent = strings.TrimSpace(userAgent)
-	if userAgent == "" {
-		userAgent = defaultUserAgent
-	}
-	c.mu.Lock()
-	c.userAgent = userAgent
-	c.mu.Unlock()
-}
-
-// SetBatchWindow sets how long the first lookup of a batch waits for others to
-// join it. Zero sends every lookup on its own.
-func (c *Client) SetBatchWindow(window time.Duration) {
-	if window < 0 {
-		window = 0
-	}
-	c.batchMu.Lock()
-	c.batchWindow = window
-	c.batchMu.Unlock()
-}
-
-func (c *Client) snapshot() (apiKey, baseURL, userAgent string) {
+func (c *Client) currentAPIKey() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.apiKey, c.baseURL, c.userAgent
+	return c.apiKey
 }
 
-// FetchMedia looks up one title.
+// fetchMedia looks up one title.
 //
 // idProvider is "imdb" or "tmdb" and mediaType is "movie" or "show", matching
 // MDBList's /{media_provider}/{media_type}/{media_id} route. A nil response
 // with a nil error means "no data", which is a normal outcome; an error says
 // why MDBList could not answer (see errors.go).
-func (c *Client) FetchMedia(ctx context.Context, idProvider, mediaType, mediaID string) (*mediaResponse, error) {
-	if idProvider == "" || mediaType == "" || mediaID == "" {
+func (c *Client) fetchMedia(ctx context.Context, idProvider, mediaType, externalID string) (*mediaResponse, error) {
+	if idProvider == "" || mediaType == "" || externalID == "" {
 		return nil, nil
 	}
 
-	if apiKey, _, _ := c.snapshot(); apiKey == "" {
+	if c.currentAPIKey() == "" {
 		// Not configured yet. The host logs this quietly; nothing here does.
 		return nil, ErrNotConfigured
 	}
@@ -165,7 +163,7 @@ func (c *Client) FetchMedia(ctx context.Context, idProvider, mediaType, mediaID 
 		return nil, ErrQuotaExhausted
 	}
 
-	answer := c.enqueue(batchKey{idProvider: idProvider, mediaType: mediaType}, mediaID)
+	answer := c.enqueue(batchKey{idProvider: idProvider, mediaType: mediaType}, externalID)
 	select {
 	case result := <-answer:
 		return result.response, result.err
@@ -179,16 +177,19 @@ func (c *Client) FetchMedia(ctx context.Context, idProvider, mediaType, mediaID 
 // whether MDBList took the request: it answered, or said it does not know the
 // title, rather than refusing the request or failing. err says why a lookup
 // that was not accepted got no answer.
-func (c *Client) fetchSingle(ctx context.Context, key batchKey, mediaID string) (*mediaResponse, bool, error) {
-	apiKey, baseURL, _ := c.snapshot()
+func (c *Client) fetchSingle(ctx context.Context, key batchKey, externalID string) (*mediaResponse, bool, error) {
+	apiKey := c.currentAPIKey()
+	if apiKey == "" {
+		return nil, false, ErrNotConfigured
+	}
 	endpoint := fmt.Sprintf("%s/%s/%s/%s?apikey=%s",
-		baseURL,
+		defaultBaseURL,
 		url.PathEscape(key.idProvider),
 		url.PathEscape(key.mediaType),
-		url.PathEscape(mediaID),
+		url.PathEscape(externalID),
 		url.QueryEscape(apiKey),
 	)
-	label := key.idProvider + "/" + key.mediaType + "/" + mediaID
+	label := key.idProvider + "/" + key.mediaType + "/" + externalID
 
 	status, body, err := c.send(ctx, http.MethodGet, endpoint, nil, maxResponseBody, label)
 	if err != nil {
@@ -277,9 +278,8 @@ func (c *Client) send(ctx context.Context, method, endpoint string, payload []by
 		log.Printf("mdblist: build request for %s: %v", label, err)
 		return 0, nil, fmt.Errorf("%w: build request: %v", ErrUnavailable, err)
 	}
-	_, _, userAgent := c.snapshot()
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("User-Agent", c.userAgent)
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -325,13 +325,13 @@ func redact(message string) string {
 func (c *Client) coolingDown() bool {
 	c.quotaMu.Lock()
 	defer c.quotaMu.Unlock()
-	return c.now().Before(c.cooldownUntil)
+	return time.Now().Before(c.cooldownUntil)
 }
 
 // pauseUntil parks the client until the given time, logging only when the
 // pause begins or grows.
 func (c *Client) pauseUntil(until time.Time, reason string) {
-	now := c.now()
+	now := time.Now()
 	if until.After(now.Add(maxCooldown)) {
 		until = now.Add(maxCooldown)
 	}
@@ -373,7 +373,7 @@ func (c *Client) pauseForLimit(header http.Header, message string) {
 		reason = "rate limited (" + message + ")"
 	}
 
-	now := c.now()
+	now := time.Now()
 	if until, ok := retryAfter(header, now); ok {
 		c.pauseUntil(until, reason)
 		return

@@ -4,15 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/Silo-Server/silo-plugin-metadata-mdblist/metadata"
+	"testing/synctest"
+	"time"
 )
 
 // jawsFixturePath is a real captured MDBList response. Every rating-scale
@@ -47,47 +48,112 @@ func ratingsBody(ratings string) string {
 	return `{"title":"Test","type":"movie","ratings":` + ratings + `}`
 }
 
-// fakeAPI is a stand-in MDBList. It records every request so tests can assert
-// both the route the plugin chose and, just as importantly, that it made no
-// request at all when it had nothing to look up.
-type fakeAPI struct {
-	server *httptest.Server
-
-	mu     sync.Mutex
-	paths  []string
-	keys   []string
-	status int
-	body   string
+// recordedRequest is one HTTP request observed by the mock transport.
+type recordedRequest struct {
+	method    string
+	path      string
+	query     string
+	apiKey    string
+	accept    string
+	userAgent string
+	ids       []any
+	appended  []string
+	at        time.Time
 }
 
-func newFakeAPI(t *testing.T, status int, body string) *fakeAPI {
-	t.Helper()
-
-	api := &fakeAPI{status: status, body: body}
-	api.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		api.mu.Lock()
-		api.paths = append(api.paths, r.URL.Path)
-		api.keys = append(api.keys, r.URL.Query().Get("apikey"))
-		status, body := api.status, api.body
-		api.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(api.server.Close)
-	return api
+// mockResponse is what a scripted transport handler returns.
+type mockResponse struct {
+	status  int
+	headers http.Header
+	body    string
+	err     error
 }
 
-func (a *fakeAPI) requests() (paths, keys []string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]string(nil), a.paths...), append([]string(nil), a.keys...)
+// mockTransport is an in-memory http.RoundTripper stand-in for MDBList.
+type mockTransport struct {
+	mu       sync.Mutex
+	requests []recordedRequest
+	handle   func(req recordedRequest) mockResponse
 }
 
-func (a *fakeAPI) client(apiKey string) *Client {
-	client := NewClient()
-	client.SetBaseURL(a.server.URL)
+func newStaticTransport(status int, body string) *mockTransport {
+	return newScriptedTransport(func(recordedRequest) mockResponse {
+		return mockResponse{status: status, body: body}
+	})
+}
+
+func newScriptedTransport(handle func(req recordedRequest) mockResponse) *mockTransport {
+	return &mockTransport{handle: handle}
+}
+
+func (m *mockTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	recorded := recordedRequest{
+		method:    r.Method,
+		path:      r.URL.Path,
+		query:     r.URL.RawQuery,
+		apiKey:    r.URL.Query().Get("apikey"),
+		accept:    r.Header.Get("Accept"),
+		userAgent: r.Header.Get("User-Agent"),
+		at:        time.Now(),
+	}
+	if r.Method == http.MethodPost && r.Body != nil {
+		var body struct {
+			IDs              []any    `json:"ids"`
+			AppendToResponse []string `json:"append_to_response"`
+		}
+		data, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(data, &body)
+		recorded.ids = body.IDs
+		recorded.appended = body.AppendToResponse
+	}
+
+	m.mu.Lock()
+	m.requests = append(m.requests, recorded)
+	m.mu.Unlock()
+
+	resp := m.handle(recorded)
+	if resp.err != nil {
+		return nil, resp.err
+	}
+	status := resp.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	headers := resp.headers.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if headers.Get("Content-Type") == "" {
+		headers.Set("Content-Type", "application/json")
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     headers,
+		Body:       io.NopCloser(strings.NewReader(resp.body)),
+		Request:    r,
+	}, nil
+}
+
+func (m *mockTransport) seen() []recordedRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]recordedRequest(nil), m.requests...)
+}
+
+func (m *mockTransport) pathsAndKeys() (paths, keys []string) {
+	seen := m.seen()
+	paths = make([]string, len(seen))
+	keys = make([]string, len(seen))
+	for i, req := range seen {
+		paths[i] = req.path
+		keys[i] = req.apiKey
+	}
+	return paths, keys
+}
+
+func (m *mockTransport) client(apiKey string, opts ...Option) *Client {
+	allOpts := append([]Option{WithTransport(m)}, opts...)
+	client := NewClient(allOpts...)
 	client.SetAPIKey(apiKey)
 	return client
 }
@@ -117,7 +183,7 @@ func TestRatingsPinnedToJawsFixture(t *testing.T) {
 		t.Fatal("resultFromResponse() = nil, want a result for a decoded MDBList response")
 	}
 
-	want := metadata.Ratings{
+	want := Ratings{
 		IMDB:       8.1,
 		TMDB:       7.6,
 		RTCritic:   97,
@@ -134,44 +200,44 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 	tests := []struct {
 		name    string
 		ratings string
-		want    metadata.Ratings
+		want    Ratings
 	}{
 		{
 			name:    "imdb value is native 0-10 and passes through",
 			ratings: `[{"source":"imdb","value":8.1,"score":81}]`,
-			want:    metadata.Ratings{IMDB: 8.1},
+			want:    Ratings{IMDB: 8.1},
 		},
 		{
 			name:    "imdb without a value falls back to score divided by ten",
 			ratings: `[{"source":"imdb","value":null,"score":81}]`,
-			want:    metadata.Ratings{IMDB: 8.1},
+			want:    Ratings{IMDB: 8.1},
 		},
 		{
 			name:    "tmdb value is a percentage and is divided by ten",
 			ratings: `[{"source":"tmdb","value":76,"score":76}]`,
-			want:    metadata.Ratings{TMDB: 7.6},
+			want:    Ratings{TMDB: 7.6},
 		},
 		{
 			name:    "tmdb without a value falls back to score divided by ten",
 			ratings: `[{"source":"tmdb","value":null,"score":76}]`,
-			want:    metadata.Ratings{TMDB: 7.6},
+			want:    Ratings{TMDB: 7.6},
 		},
 		{
 			name:    "tomatoes is the rotten tomatoes critic score out of 100",
 			ratings: `[{"source":"tomatoes","value":97,"score":97}]`,
-			want:    metadata.Ratings{RTCritic: 97},
+			want:    Ratings{RTCritic: 97},
 		},
 		{
 			name:    "audience is the rotten tomatoes audience score out of 100",
 			ratings: `[{"source":"audience","value":89,"score":89}]`,
-			want:    metadata.Ratings{RTAudience: 89},
+			want:    Ratings{RTAudience: 89},
 		},
 		{
 			// The score-only path for the 0-100 columns, matching the cases
 			// above that cover it for imdb and tmdb.
 			name:    "rotten tomatoes scores fall back to score when value is null",
 			ratings: `[{"source":"tomatoes","value":null,"score":97},{"source":"audience","value":null,"score":89}]`,
-			want:    metadata.Ratings{RTCritic: 97, RTAudience: 89},
+			want:    Ratings{RTCritic: 97, RTAudience: 89},
 		},
 		{
 			// No captured MDBList response contains an "audience" entry, so
@@ -182,19 +248,19 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 			// fixture and may fall back to value.
 			name:    "an audience entry with no score is skipped rather than guessed",
 			ratings: `[{"source":"audience","value":4.5}]`,
-			want:    metadata.Ratings{},
+			want:    Ratings{},
 		},
 		{
 			// rating_rt_critic and rating_rt_audience are integer columns, so a
 			// fractional percentage is rounded rather than truncated.
 			name:    "fractional rotten tomatoes scores round to the nearest whole percent",
 			ratings: `[{"source":"tomatoes","value":96.5,"score":96.5},{"source":"audience","value":88.4,"score":88.4}]`,
-			want:    metadata.Ratings{RTCritic: 97, RTAudience: 88},
+			want:    Ratings{RTCritic: 97, RTAudience: 88},
 		},
 		{
 			name:    "source names are matched case and whitespace insensitively",
 			ratings: `[{"source":" IMDb ","value":8.1,"score":81},{"source":"TMDB","value":76,"score":76}]`,
-			want:    metadata.Ratings{IMDB: 8.1, TMDB: 7.6},
+			want:    Ratings{IMDB: 8.1, TMDB: 7.6},
 		},
 		{
 			// Silo has no column for these, and the host drops any ratings key
@@ -206,12 +272,12 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 				`{"source":"letterboxd","value":8,"score":80},` +
 				`{"source":"rogerebert","value":4,"score":null},` +
 				`{"source":"myanimelist","value":null,"score":null}]`,
-			want: metadata.Ratings{},
+			want: Ratings{},
 		},
 		{
 			name:    "all four columns fill from one response",
 			ratings: `[{"source":"imdb","value":8.1,"score":81},{"source":"tmdb","value":76,"score":76},{"source":"tomatoes","value":97,"score":97},{"source":"audience","value":90,"score":90}]`,
-			want:    metadata.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97, RTAudience: 90},
+			want:    Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97, RTAudience: 90},
 		},
 	}
 
@@ -236,17 +302,17 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 	tests := []struct {
 		name    string
 		ratings string
-		want    metadata.Ratings
+		want    Ratings
 	}{
 		{
 			name:    "null value and null score",
 			ratings: `[{"source":"imdb","value":null,"score":null},{"source":"tmdb","value":null,"score":null},{"source":"tomatoes","value":null,"score":null},{"source":"audience","value":null,"score":null}]`,
-			want:    metadata.Ratings{},
+			want:    Ratings{},
 		},
 		{
 			name:    "value and score fields absent altogether",
 			ratings: `[{"source":"imdb"},{"source":"tmdb"},{"source":"tomatoes"},{"source":"audience"}]`,
-			want:    metadata.Ratings{},
+			want:    Ratings{},
 		},
 		{
 			// Zero is the absent sentinel at every layer, host side included,
@@ -255,24 +321,24 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 			// emitting a bare 0 would be dropped by the host's merge anyway.
 			name:    "explicit zeros are treated as unrated",
 			ratings: `[{"source":"imdb","value":0,"score":0},{"source":"tomatoes","value":0,"score":0}]`,
-			want:    metadata.Ratings{},
+			want:    Ratings{},
 		},
 		{
 			name:    "an empty ratings array yields no ratings",
 			ratings: `[]`,
-			want:    metadata.Ratings{},
+			want:    Ratings{},
 		},
 		{
 			// A duplicate, unrated entry for a source must not clobber the
 			// rating an earlier entry already supplied.
 			name:    "a later unrated entry does not overwrite an earlier rating",
 			ratings: `[{"source":"imdb","value":8.1,"score":81},{"source":"imdb","value":null,"score":null}]`,
-			want:    metadata.Ratings{IMDB: 8.1},
+			want:    Ratings{IMDB: 8.1},
 		},
 		{
 			name:    "an entry with no source is ignored",
 			ratings: `[{"source":"","value":8.1,"score":81}]`,
-			want:    metadata.Ratings{},
+			want:    Ratings{},
 		},
 	}
 
@@ -298,7 +364,7 @@ func TestCertificationAndAdvisoryAge(t *testing.T) {
 	if got, want := fixture.AdvisoryAge, 13; got != want {
 		t.Fatalf("fixture AdvisoryAge = %d, want %d", got, want)
 	}
-	if got, want := fixture.AdvisorySource, metadata.AdvisorySourceCommonSense; got != want {
+	if got, want := fixture.AdvisorySource, AdvisorySourceCommonSense; got != want {
 		t.Fatalf("fixture AdvisorySource = %q, want %q", got, want)
 	}
 
@@ -314,14 +380,14 @@ func TestCertificationAndAdvisoryAge(t *testing.T) {
 			body:              `{"certification":"PG-13","commonsense":false,"age_rating":13}`,
 			wantContentRating: "PG-13",
 			wantAge:           13,
-			wantSource:        metadata.AdvisorySourceMDBList,
+			wantSource:        AdvisorySourceMDBList,
 		},
 		{
 			name:              "certification is trimmed",
 			body:              `{"certification":"  R  ","commonsense":true,"age_rating":17}`,
 			wantContentRating: "R",
 			wantAge:           17,
-			wantSource:        metadata.AdvisorySourceCommonSense,
+			wantSource:        AdvisorySourceCommonSense,
 		},
 		{
 			name:              "a null age rating leaves no advisory at all",
@@ -342,7 +408,7 @@ func TestCertificationAndAdvisoryAge(t *testing.T) {
 			body:              `{"age_rating":13,"commonsense":true}`,
 			wantContentRating: "",
 			wantAge:           13,
-			wantSource:        metadata.AdvisorySourceCommonSense,
+			wantSource:        AdvisorySourceCommonSense,
 		},
 	}
 
@@ -451,11 +517,11 @@ func TestGetMetadataWithoutUsableIDMakesNoRequest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			api := newFakeAPI(t, http.StatusOK, jawsFixture(t))
-			provider := api.client("test-key")
+			transport := newStaticTransport(http.StatusOK, jawsFixture(t))
+			client := transport.client("test-key")
 
-			result, err := provider.GetMetadata(context.Background(), metadata.MetadataRequest{
-				ProviderIDs: tt.providerIDs,
+			result, err := client.GetMetadata(context.Background(), Request{
+				ExternalIDs: tt.providerIDs,
 				ContentType: "movie",
 			})
 			if err != nil {
@@ -464,7 +530,7 @@ func TestGetMetadataWithoutUsableIDMakesNoRequest(t *testing.T) {
 			if result != nil {
 				t.Fatalf("GetMetadata() = %+v, want no result for %+v", result, tt.providerIDs)
 			}
-			if paths, _ := api.requests(); len(paths) != 0 {
+			if paths, _ := transport.pathsAndKeys(); len(paths) != 0 {
 				t.Fatalf("made %d MDBList request(s) %v, want none", len(paths), paths)
 			}
 		})
@@ -481,11 +547,11 @@ func TestGetMetadataUnsupportedItemType(t *testing.T) {
 		t.Run("item type "+itemType, func(t *testing.T) {
 			t.Parallel()
 
-			api := newFakeAPI(t, http.StatusOK, jawsFixture(t))
-			provider := api.client("test-key")
+			transport := newStaticTransport(http.StatusOK, jawsFixture(t))
+			client := transport.client("test-key")
 
-			result, err := provider.GetMetadata(context.Background(), metadata.MetadataRequest{
-				ProviderIDs: map[string]string{"imdb": "tt0073195"},
+			result, err := client.GetMetadata(context.Background(), Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
 				ContentType: itemType,
 			})
 			if err != nil {
@@ -494,7 +560,7 @@ func TestGetMetadataUnsupportedItemType(t *testing.T) {
 			if result != nil {
 				t.Fatalf("GetMetadata() = %+v, want no result", result)
 			}
-			if paths, _ := api.requests(); len(paths) != 0 {
+			if paths, _ := transport.pathsAndKeys(); len(paths) != 0 {
 				t.Fatalf("made %d MDBList request(s) %v, want none", len(paths), paths)
 			}
 		})
@@ -504,6 +570,7 @@ func TestGetMetadataUnsupportedItemType(t *testing.T) {
 func TestGetMetadataRouteSelection(t *testing.T) {
 	t.Parallel()
 
+	fixture := jawsFixture(t)
 	tests := []struct {
 		name        string
 		providerIDs map[string]string
@@ -572,36 +639,87 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 			itemType:    "movie",
 			wantPath:    "/imdb/movie/tt0073195",
 		},
+		{
+			name:        "external id keys are matched case and whitespace insensitively",
+			providerIDs: map[string]string{" IMDB ": "tt0073195"},
+			itemType:    "movie",
+			wantPath:    "/imdb/movie/tt0073195",
+		},
+		{
+			name:        "mixed-case tmdb key still beats imdb",
+			providerIDs: map[string]string{"imdb": "tt0073195", " TMDB ": "578"},
+			itemType:    "movie",
+			wantPath:    "/tmdb/movie/578",
+		},
+		{
+			name:        "exact lowercase key wins over mixed-case duplicate",
+			providerIDs: map[string]string{"tmdb": "578", "TMDB": "999"},
+			itemType:    "movie",
+			wantPath:    "/tmdb/movie/578",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				body := fixture
+				if strings.Contains(tt.wantPath, "/show/") {
+					body = `{"type":"show","certification":"TV-MA"}`
+				}
+				transport := newStaticTransport(http.StatusOK, body)
+				client := transport.client("test-key")
 
-			body := jawsFixture(t)
-			if strings.Contains(tt.wantPath, "/show/") {
-				body = `{"type":"show","certification":"TV-MA"}`
-			}
-			api := newFakeAPI(t, http.StatusOK, body)
-			provider := api.client("test-key")
+				result, err := client.GetMetadata(context.Background(), Request{
+					ExternalIDs: tt.providerIDs,
+					ContentType: tt.itemType,
+				})
+				synctest.Wait()
+				if err != nil {
+					t.Fatalf("GetMetadata() returned error: %v", err)
+				}
+				if result == nil {
+					t.Fatal("GetMetadata() = nil, want metadata")
+				}
 
-			result, err := provider.GetMetadata(context.Background(), metadata.MetadataRequest{
-				ProviderIDs: tt.providerIDs,
-				ContentType: tt.itemType,
+				paths, keys := transport.pathsAndKeys()
+				if want := []string{tt.wantPath}; !reflect.DeepEqual(paths, want) {
+					t.Fatalf("request paths = %v, want %v", paths, want)
+				}
+				if want := []string{"test-key"}; !reflect.DeepEqual(keys, want) {
+					t.Fatalf("apikey query values = %v, want %v", keys, want)
+				}
 			})
-			if err != nil {
-				t.Fatalf("GetMetadata() returned error: %v", err)
-			}
-			if result == nil {
-				t.Fatal("GetMetadata() = nil, want metadata")
-			}
+		})
+	}
+}
 
-			paths, keys := api.requests()
-			if want := []string{tt.wantPath}; !reflect.DeepEqual(paths, want) {
-				t.Fatalf("request paths = %v, want %v", paths, want)
+// TestGetMetadataWithoutAPIKeyMakesNoRequest pins that an unconfigured client
+// parks instead of calling MDBList, and that the key is trimmed so an admin
+// form value of only spaces counts as unconfigured.
+func TestGetMetadataWithoutAPIKeyMakesNoRequest(t *testing.T) {
+	t.Parallel()
+
+	fixture := jawsFixture(t)
+	for _, apiKey := range []string{"", "   ", "\t\n"} {
+		t.Run("api key "+strconv.Quote(apiKey), func(t *testing.T) {
+			t.Parallel()
+
+			transport := newStaticTransport(http.StatusOK, fixture)
+			client := transport.client(apiKey)
+
+			result, err := client.GetMetadata(context.Background(), Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			if !errors.Is(err, ErrNotConfigured) {
+				t.Fatalf("GetMetadata() error = %v, want ErrNotConfigured", err)
 			}
-			if want := []string{"test-key"}; !reflect.DeepEqual(keys, want) {
-				t.Fatalf("apikey query values = %v, want %v", keys, want)
+			if result != nil {
+				t.Fatalf("GetMetadata() = %+v, want no result", result)
+			}
+			if paths, _ := transport.pathsAndKeys(); len(paths) != 0 {
+				t.Fatalf("made %d request(s) %v, want none", len(paths), paths)
 			}
 		})
 	}
@@ -618,6 +736,7 @@ func TestGetMetadataReportsWhyMDBListCannotAnswer(t *testing.T) {
 		apiKey       string
 		status       int
 		body         string
+		transportErr error
 		wantErr      error
 		wantRequests int
 	}{
@@ -625,39 +744,73 @@ func TestGetMetadataReportsWhyMDBListCannotAnswer(t *testing.T) {
 		{name: "unauthorized", apiKey: "bad", status: http.StatusUnauthorized, body: `{"error":"Invalid API key"}`, wantErr: ErrKeyRejected, wantRequests: 1},
 		{name: "forbidden", apiKey: "bad", status: http.StatusForbidden, body: ``, wantErr: ErrKeyRejected, wantRequests: 1},
 		{name: "not found", apiKey: "k", status: http.StatusNotFound, body: `{"error":"not found"}`, wantRequests: 1},
+		{name: "refused title 422", apiKey: "k", status: http.StatusUnprocessableEntity, body: `{"error":"bad id"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 		{name: "rate limited", apiKey: "k", status: http.StatusTooManyRequests, body: `{"error":"limit"}`, wantErr: ErrQuotaExhausted, wantRequests: 1},
-		{name: "server error", apiKey: "k", status: http.StatusInternalServerError, body: ``, wantErr: ErrUnavailable, wantRequests: 1},
+		{name: "server error 500", apiKey: "k", status: http.StatusInternalServerError, body: ``, wantErr: ErrUnavailable, wantRequests: 1},
+		{name: "server error 503", apiKey: "k", status: http.StatusServiceUnavailable, body: ``, wantErr: ErrUnavailable, wantRequests: 1},
+		{name: "unreachable host", apiKey: "k", transportErr: errors.New("dial tcp: connection refused"), wantErr: ErrUnavailable, wantRequests: 1},
 		{name: "quota exhausted behind a 200", apiKey: "k", status: http.StatusOK, body: `{"error":"API request limit reached","response":false}`, wantErr: ErrQuotaExhausted, wantRequests: 1},
+		{name: "title error behind a 200", apiKey: "k", status: http.StatusOK, body: `{"error":"Something went wrong"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 		{name: "explicit response false", apiKey: "k", status: http.StatusOK, body: `{"response":false}`, wantRequests: 1},
 		{name: "truncated json", apiKey: "k", status: http.StatusOK, body: `{"ratings":[`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 		{name: "an html error page instead of json", apiKey: "k", status: http.StatusOK, body: `<html><body>nope</body></html>`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "a non-object json body", apiKey: "k", status: http.StatusOK, body: `[]`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				transport := newScriptedTransport(func(recordedRequest) mockResponse {
+					return mockResponse{status: tt.status, body: tt.body, err: tt.transportErr}
+				})
+				client := transport.client(tt.apiKey)
 
-			api := newFakeAPI(t, tt.status, tt.body)
-			provider := api.client(tt.apiKey)
-
-			result, err := provider.GetMetadata(context.Background(), metadata.MetadataRequest{
-				ProviderIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
+				result, err := client.GetMetadata(context.Background(), Request{
+					ExternalIDs: map[string]string{"imdb": "tt0073195"},
+					ContentType: "movie",
+				})
+				synctest.Wait()
+				if tt.wantErr == nil && err != nil {
+					t.Fatalf("GetMetadata() returned error: %v", err)
+				}
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("GetMetadata() error = %v, want %v", err, tt.wantErr)
+				}
+				if result != nil {
+					t.Fatalf("GetMetadata() = %+v, want no result", result)
+				}
+				if paths, _ := transport.pathsAndKeys(); len(paths) != tt.wantRequests {
+					t.Fatalf("made %d MDBList request(s) %v, want %d", len(paths), paths, tt.wantRequests)
+				}
 			})
-			if tt.wantErr == nil && err != nil {
-				t.Fatalf("GetMetadata() returned error: %v", err)
-			}
-			if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("GetMetadata() error = %v, want %v", err, tt.wantErr)
-			}
-			if result != nil {
-				t.Fatalf("GetMetadata() = %+v, want no result", result)
-			}
-			if paths, _ := api.requests(); len(paths) != tt.wantRequests {
-				t.Fatalf("made %d MDBList request(s) %v, want %d", len(paths), paths, tt.wantRequests)
-			}
 		})
 	}
+}
+
+// TestGetMetadataKeepsATitleWithAMistypedField: one field of an unexpected
+// type must not cost the title its ratings.
+func TestGetMetadataKeepsATitleWithAMistypedField(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusOK, `{"type":"movie","year":"1975","ratings":[{"source":"imdb","value":8.1}]}`)
+		client := transport.client("test-key")
+
+		result, err := client.GetMetadata(context.Background(), Request{
+			ExternalIDs: map[string]string{"imdb": "tt0073195"},
+			ContentType: "movie",
+		})
+		synctest.Wait()
+		if err != nil {
+			t.Fatalf("GetMetadata() returned error: %v", err)
+		}
+		if result == nil || result.Ratings.IMDB != 8.1 {
+			t.Fatalf("result = %+v, want IMDb 8.1", result)
+		}
+		if result.Year != 0 {
+			t.Fatalf("Year = %d, want 0 for the mistyped field", result.Year)
+		}
+	})
 }
 
 // TestGetMetadataPropagatesContextError: a canceled or expired context is the
@@ -665,14 +818,14 @@ func TestGetMetadataReportsWhyMDBListCannotAnswer(t *testing.T) {
 func TestGetMetadataPropagatesContextError(t *testing.T) {
 	t.Parallel()
 
-	api := newFakeAPI(t, http.StatusOK, jawsFixture(t))
-	provider := api.client("test-key")
+	transport := newStaticTransport(http.StatusOK, jawsFixture(t))
+	client := transport.client("test-key")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	result, err := provider.GetMetadata(ctx, metadata.MetadataRequest{
-		ProviderIDs: map[string]string{"imdb": "tt0073195"},
+	result, err := client.GetMetadata(ctx, Request{
+		ExternalIDs: map[string]string{"imdb": "tt0073195"},
 		ContentType: "movie",
 	})
 	if err == nil {
@@ -680,5 +833,8 @@ func TestGetMetadataPropagatesContextError(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("GetMetadata() error = %v, want context.Canceled", err)
+	}
+	if paths, _ := transport.pathsAndKeys(); len(paths) != 0 {
+		t.Fatalf("made %d request(s) %v, want none", len(paths), paths)
 	}
 }

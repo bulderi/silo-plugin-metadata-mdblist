@@ -2,85 +2,16 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
-
-// recordedRequest is one request the scripted API saw.
-type recordedRequest struct {
-	method    string
-	path      string
-	query     string
-	userAgent string
-	ids       []any
-	appended  []string
-}
-
-// scriptedAPI is a fake MDBList whose answer is computed per request, for
-// tests that need the single and batch routes to answer differently.
-type scriptedAPI struct {
-	server *httptest.Server
-
-	mu       sync.Mutex
-	requests []recordedRequest
-	handle   func(w http.ResponseWriter, req recordedRequest)
-}
-
-func newScriptedAPI(t *testing.T, handle func(w http.ResponseWriter, req recordedRequest)) *scriptedAPI {
-	t.Helper()
-
-	api := &scriptedAPI{handle: handle}
-	api.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recorded := recordedRequest{
-			method:    r.Method,
-			path:      r.URL.Path,
-			query:     r.URL.RawQuery,
-			userAgent: r.Header.Get("User-Agent"),
-		}
-		if r.Method == http.MethodPost {
-			var body struct {
-				IDs              []any    `json:"ids"`
-				AppendToResponse []string `json:"append_to_response"`
-			}
-			data, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(data, &body)
-			recorded.ids = body.IDs
-			recorded.appended = body.AppendToResponse
-		}
-
-		api.mu.Lock()
-		api.requests = append(api.requests, recorded)
-		api.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		api.handle(w, recorded)
-	}))
-	t.Cleanup(api.server.Close)
-	return api
-}
-
-func (a *scriptedAPI) seen() []recordedRequest {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]recordedRequest(nil), a.requests...)
-}
-
-func (a *scriptedAPI) client(window time.Duration) *Client {
-	client := NewClient()
-	client.SetBaseURL(a.server.URL)
-	client.SetAPIKey("test-key")
-	client.SetBatchWindow(window)
-	return client
-}
 
 // movieBody is a minimal media answer carrying its own IDs, the way both the
 // single and the batch endpoint answer.
@@ -89,124 +20,131 @@ func movieBody(imdbID string, tmdbID int, imdbRating float64) string {
 		imdbID, tmdbID, imdbRating)
 }
 
-// fetchAll runs lookups concurrently, as the host's match workers do.
-func fetchAll(t *testing.T, client *Client, idProvider string, ids ...string) map[string]*mediaResponse {
+// batchMovieBodies builds a JSON array of movieBody answers for a batch of
+// tt-prefixed IMDb IDs.
+func batchMovieBodies(ids []any) string {
+	elements := make([]string, 0, len(ids))
+	for _, id := range ids {
+		text := id.(string)
+		number, _ := strconv.Atoi(strings.TrimPrefix(text, "tt"))
+		elements = append(elements, movieBody(text, number, float64(number)))
+	}
+	return "[" + strings.Join(elements, ",") + "]"
+}
+
+type metadataOutcome struct {
+	result *Result
+	err    error
+}
+
+// lookupAll runs GetMetadata lookups concurrently, as the host's match workers do.
+func lookupAll(t *testing.T, client *Client, idProvider string, ids ...string) map[string]*Result {
 	t.Helper()
 
-	var mu sync.Mutex
-	answers := make(map[string]*mediaResponse, len(ids))
-	var wg sync.WaitGroup
-	for _, id := range ids {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			response, err := client.FetchMedia(context.Background(), idProvider, "movie", id)
-			if err != nil {
-				t.Errorf("FetchMedia(%s) returned error: %v", id, err)
-				return
-			}
-			mu.Lock()
-			answers[id] = response
-			mu.Unlock()
-		}()
+	outcomes := lookupAllOutcomes(client, idProvider, ids...)
+	answers := make(map[string]*Result, len(ids))
+	for id, outcome := range outcomes {
+		if outcome.err != nil {
+			t.Errorf("GetMetadata(%s) returned error: %v", id, outcome.err)
+			continue
+		}
+		answers[id] = outcome.result
 	}
-	wg.Wait()
 	return answers
 }
 
-// fetchAllResults runs lookups concurrently and returns each one's answer or
+// lookupAllOutcomes runs lookups concurrently and returns each one's answer or
 // error, for batches where some lookups are expected to fail.
-func fetchAllResults(client *Client, idProvider string, ids ...string) map[string]lookupResult {
+func lookupAllOutcomes(client *Client, idProvider string, ids ...string) map[string]metadataOutcome {
 	var mu sync.Mutex
-	results := make(map[string]lookupResult, len(ids))
+	outcomes := make(map[string]metadataOutcome, len(ids))
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		wg.Go(func() {
-			response, err := client.FetchMedia(context.Background(), idProvider, "movie", id)
+			result, err := client.GetMetadata(context.Background(), Request{
+				ExternalIDs: map[string]string{idProvider: id},
+				ContentType: "movie",
+			})
 			mu.Lock()
-			results[id] = lookupResult{response: response, err: err}
+			outcomes[id] = metadataOutcome{result: result, err: err}
 			mu.Unlock()
 		})
 	}
 	wg.Wait()
-	return results
+	synctest.Wait()
+	return outcomes
 }
 
-// fetchAllErrors runs lookups that are all expected to fail and returns each
+// lookupAllErrors runs lookups that are all expected to fail and returns each
 // one's error.
-func fetchAllErrors(t *testing.T, client *Client, idProvider string, ids ...string) map[string]error {
+func lookupAllErrors(t *testing.T, client *Client, idProvider string, ids ...string) map[string]error {
 	t.Helper()
 
 	errs := make(map[string]error, len(ids))
-	for id, result := range fetchAllResults(client, idProvider, ids...) {
-		if result.response != nil {
-			t.Errorf("FetchMedia(%s) = %+v, want no data", id, result.response)
+	for id, outcome := range lookupAllOutcomes(client, idProvider, ids...) {
+		if outcome.result != nil {
+			t.Errorf("GetMetadata(%s) = %+v, want no data", id, outcome.result)
 		}
-		errs[id] = result.err
+		errs[id] = outcome.err
 	}
 	return errs
 }
 
-func imdbRating(response *mediaResponse) float64 {
-	if response == nil {
+func resultIMDB(result *Result) float64 {
+	if result == nil {
 		return -1
 	}
-	for _, entry := range response.Ratings {
-		if entry.Source == "imdb" && entry.Value != nil {
-			return *entry.Value
-		}
-	}
-	return 0
+	return result.Ratings.IMDB
 }
 
 // TestConcurrentLookupsShareOneBatchRequest is the quota win: lookups that
 // arrive together cost one request, and each gets its own title back.
 func TestConcurrentLookupsShareOneBatchRequest(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method != http.MethodPost {
+				return mockResponse{status: http.StatusTeapot}
+			}
+			// Answer out of order, to prove correlation is by ID rather than by
+			// position.
+			return mockResponse{body: "[" +
+				movieBody("tt0000003", 3, 3.3) + "," +
+				movieBody("tt0000001", 1, 1.1) + "]"}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		if req.method != http.MethodPost {
-			w.WriteHeader(http.StatusTeapot)
-			return
+		answers := lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003")
+
+		requests := transport.seen()
+		if len(requests) != 1 {
+			t.Fatalf("made %d requests %+v, want one batch", len(requests), requests)
 		}
-		// Answer out of order, to prove correlation is by ID rather than by
-		// position.
-		_, _ = io.WriteString(w, "["+
-			movieBody("tt0000003", 3, 3.3)+","+
-			movieBody("tt0000001", 1, 1.1)+"]")
+		batch := requests[0]
+		if batch.path != "/imdb/movie/" {
+			t.Fatalf("batch path = %q, want /imdb/movie/", batch.path)
+		}
+		if !strings.Contains(batch.query, "apikey=test-key") {
+			t.Fatalf("batch query = %q, want the api key", batch.query)
+		}
+		if len(batch.ids) != 3 {
+			t.Fatalf("batch ids = %v, want the three requested", batch.ids)
+		}
+		// Keywords are not used, so none are requested.
+		if len(batch.appended) != 0 {
+			t.Fatalf("append_to_response = %v, want none", batch.appended)
+		}
+
+		if got := resultIMDB(answers["tt0000001"]); got != 1.1 {
+			t.Fatalf("tt0000001 got rating %v, want its own 1.1", got)
+		}
+		if got := resultIMDB(answers["tt0000003"]); got != 3.3 {
+			t.Fatalf("tt0000003 got rating %v, want its own 3.3", got)
+		}
+		if answers["tt0000002"] != nil {
+			t.Fatalf("tt0000002 = %+v, want no data: MDBList did not answer it", answers["tt0000002"])
+		}
 	})
-	client := api.client(time.Second)
-
-	answers := fetchAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003")
-
-	requests := api.seen()
-	if len(requests) != 1 {
-		t.Fatalf("made %d requests %+v, want one batch", len(requests), requests)
-	}
-	batch := requests[0]
-	if batch.path != "/imdb/movie/" {
-		t.Fatalf("batch path = %q, want /imdb/movie/", batch.path)
-	}
-	if !strings.Contains(batch.query, "apikey=test-key") {
-		t.Fatalf("batch query = %q, want the api key", batch.query)
-	}
-	if len(batch.ids) != 3 {
-		t.Fatalf("batch ids = %v, want the three requested", batch.ids)
-	}
-	// Keywords are not used, so none are requested.
-	if len(batch.appended) != 0 {
-		t.Fatalf("append_to_response = %v, want none", batch.appended)
-	}
-
-	if got := imdbRating(answers["tt0000001"]); got != 1.1 {
-		t.Fatalf("tt0000001 got rating %v, want its own 1.1", got)
-	}
-	if got := imdbRating(answers["tt0000003"]); got != 3.3 {
-		t.Fatalf("tt0000003 got rating %v, want its own 3.3", got)
-	}
-	if answers["tt0000002"] != nil {
-		t.Fatalf("tt0000002 = %+v, want no data: MDBList did not answer it", answers["tt0000002"])
-	}
 }
 
 // TestUnmatchedBatchAnswerFallsBackToSingleLookups: an answer whose ID matches
@@ -215,124 +153,130 @@ func TestConcurrentLookupsShareOneBatchRequest(t *testing.T) {
 // unknown titles.
 func TestUnmatchedBatchAnswerFallsBackToSingleLookups(t *testing.T) {
 	t.Parallel()
-
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		if req.method == http.MethodGet {
-			if strings.HasSuffix(req.path, "/tt0000002") {
-				_, _ = io.WriteString(w, movieBody("tt0000002", 2, 2.2))
-				return
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method == http.MethodGet {
+				if strings.HasSuffix(req.path, "/tt0000002") {
+					return mockResponse{body: movieBody("tt0000002", 2, 2.2)}
+				}
+				return mockResponse{status: http.StatusNotFound}
 			}
-			w.WriteHeader(http.StatusNotFound)
-			return
+			return mockResponse{body: "[" +
+				movieBody("tt0000001", 1, 1.1) + "," +
+				movieBody("tt9999999", 2, 2.2) + "]"}
+		})
+		client := transport.client("test-key")
+
+		answers := lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003")
+
+		if got := resultIMDB(answers["tt0000001"]); got != 1.1 {
+			t.Fatalf("tt0000001 got rating %v, want 1.1 from the batch", got)
 		}
-		_, _ = io.WriteString(w, "["+
-			movieBody("tt0000001", 1, 1.1)+","+
-			movieBody("tt9999999", 2, 2.2)+"]")
+		if got := resultIMDB(answers["tt0000002"]); got != 2.2 {
+			t.Fatalf("tt0000002 got rating %v, want 2.2 from its single lookup", got)
+		}
+		if answers["tt0000003"] != nil {
+			t.Fatalf("tt0000003 = %+v, want no data: its single lookup found nothing", answers["tt0000003"])
+		}
+		// One batch, then one GET per unanswered ID; the matched one is not asked again.
+		if requests := transport.seen(); len(requests) != 3 {
+			t.Fatalf("made %d requests %+v, want the batch and two single lookups", len(requests), requests)
+		}
 	})
-	client := api.client(time.Second)
-
-	answers := fetchAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003")
-
-	if got := imdbRating(answers["tt0000001"]); got != 1.1 {
-		t.Fatalf("tt0000001 got rating %v, want 1.1 from the batch", got)
-	}
-	if got := imdbRating(answers["tt0000002"]); got != 2.2 {
-		t.Fatalf("tt0000002 got rating %v, want 2.2 from its single lookup", got)
-	}
-	if answers["tt0000003"] != nil {
-		t.Fatalf("tt0000003 = %+v, want no data: its single lookup found nothing", answers["tt0000003"])
-	}
-	// One batch, then one GET per unanswered ID; the matched one is not asked again.
-	if requests := api.seen(); len(requests) != 3 {
-		t.Fatalf("made %d requests %+v, want the batch and two single lookups", len(requests), requests)
-	}
 }
 
 func TestBatchSendsTMDBIDsAsNumbers(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{body: "[" + movieBody("tt0000001", 578, 8.1) + "," + movieBody("tt0000002", 1396, 9.5) + "]"}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		_, _ = io.WriteString(w, "["+movieBody("tt0000001", 578, 8.1)+","+movieBody("tt0000002", 1396, 9.5)+"]")
-	})
-	client := api.client(time.Second)
+		answers := lookupAll(t, client, "tmdb", "578", "1396")
 
-	answers := fetchAll(t, client, "tmdb", "578", "1396")
-
-	requests := api.seen()
-	if len(requests) != 1 {
-		t.Fatalf("made %d requests, want one batch", len(requests))
-	}
-	for _, id := range requests[0].ids {
-		if _, ok := id.(float64); !ok {
-			t.Fatalf("batch id %v is %T, want a JSON number", id, id)
+		requests := transport.seen()
+		if len(requests) != 1 {
+			t.Fatalf("made %d requests, want one batch", len(requests))
 		}
-	}
-	if got := imdbRating(answers["578"]); got != 8.1 {
-		t.Fatalf("578 got rating %v, want 8.1", got)
-	}
-	if got := imdbRating(answers["1396"]); got != 9.5 {
-		t.Fatalf("1396 got rating %v, want 9.5", got)
-	}
+		for _, id := range requests[0].ids {
+			if _, ok := id.(float64); !ok {
+				t.Fatalf("batch id %v is %T, want a JSON number", id, id)
+			}
+		}
+		if got := resultIMDB(answers["578"]); got != 8.1 {
+			t.Fatalf("578 got rating %v, want 8.1", got)
+		}
+		if got := resultIMDB(answers["1396"]); got != 9.5 {
+			t.Fatalf("1396 got rating %v, want 9.5", got)
+		}
+	})
 }
 
 // TestLoneLookupUsesTheSingleRoute keeps the common case — one refresh at a
 // time — on the endpoint the fixture was captured from.
 func TestLoneLookupUsesTheSingleRoute(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
+		})
+		client := transport.client("test-key", WithUserAgent("silo-plugin-metadata-mdblist/1.2.3"))
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		_, _ = io.WriteString(w, movieBody("tt0073195", 578, 8.1))
+		answers := lookupAll(t, client, "imdb", "tt0073195")
+
+		requests := transport.seen()
+		if len(requests) != 1 || requests[0].method != http.MethodGet {
+			t.Fatalf("requests = %+v, want one GET", requests)
+		}
+		if got, want := requests[0].path, "/imdb/movie/tt0073195"; got != want {
+			t.Fatalf("path = %q, want %q", got, want)
+		}
+		if strings.Contains(requests[0].query, "append_to_response") {
+			t.Fatalf("query = %q, want no append_to_response", requests[0].query)
+		}
+		if got, want := requests[0].accept, "application/json"; got != want {
+			t.Fatalf("Accept = %q, want %q", got, want)
+		}
+		if got, want := requests[0].userAgent, "silo-plugin-metadata-mdblist/1.2.3"; got != want {
+			t.Fatalf("User-Agent = %q, want %q", got, want)
+		}
+		if got := resultIMDB(answers["tt0073195"]); got != 8.1 {
+			t.Fatalf("rating = %v, want 8.1", got)
+		}
 	})
-	client := api.client(10 * time.Millisecond)
-	client.SetUserAgent("silo-plugin-metadata-mdblist/1.2.3")
-
-	answers := fetchAll(t, client, "imdb", "tt0073195")
-
-	requests := api.seen()
-	if len(requests) != 1 || requests[0].method != http.MethodGet {
-		t.Fatalf("requests = %+v, want one GET", requests)
-	}
-	if got, want := requests[0].path, "/imdb/movie/tt0073195"; got != want {
-		t.Fatalf("path = %q, want %q", got, want)
-	}
-	if strings.Contains(requests[0].query, "append_to_response") {
-		t.Fatalf("query = %q, want no append_to_response", requests[0].query)
-	}
-	if got, want := requests[0].userAgent, "silo-plugin-metadata-mdblist/1.2.3"; got != want {
-		t.Fatalf("User-Agent = %q, want %q", got, want)
-	}
-	if got := imdbRating(answers["tt0073195"]); got != 8.1 {
-		t.Fatalf("rating = %v, want 8.1", got)
-	}
 }
 
 func TestDuplicateLookupsShareOneSlot(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		_, _ = io.WriteString(w, movieBody("tt0073195", 578, 8.1))
-	})
-	client := api.client(100 * time.Millisecond)
-
-	var wg sync.WaitGroup
-	results := make([]*mediaResponse, 3)
-	for i := range results {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results[i], _ = client.FetchMedia(context.Background(), "imdb", "movie", "tt0073195")
-		}()
-	}
-	wg.Wait()
-
-	if requests := api.seen(); len(requests) != 1 || requests[0].method != http.MethodGet {
-		t.Fatalf("requests = %+v, want one GET for one distinct ID", requests)
-	}
-	for i, response := range results {
-		if imdbRating(response) != 8.1 {
-			t.Fatalf("caller %d got %+v, want the shared answer", i, response)
+		var wg sync.WaitGroup
+		results := make([]*Result, 3)
+		for i := range results {
+			wg.Go(func() {
+				results[i], _ = client.GetMetadata(context.Background(), Request{
+					ExternalIDs: map[string]string{"imdb": "tt0073195"},
+					ContentType: "movie",
+				})
+			})
 		}
-	}
+		wg.Wait()
+		synctest.Wait()
+
+		if requests := transport.seen(); len(requests) != 1 || requests[0].method != http.MethodGet {
+			t.Fatalf("requests = %+v, want one GET for one distinct ID", requests)
+		}
+		for i, result := range results {
+			if resultIMDB(result) != 8.1 {
+				t.Fatalf("caller %d got %+v, want the shared answer", i, result)
+			}
+		}
+	})
 }
 
 // TestRejectedBatchFallsBackAndRemembers covers an account or ID form the
@@ -340,117 +284,128 @@ func TestDuplicateLookupsShareOneSlot(t *testing.T) {
 // sticks so the next scan does not pay for the refusal again.
 func TestRejectedBatchFallsBackAndRemembers(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method == http.MethodPost {
+				return mockResponse{status: http.StatusBadRequest, body: `{"error":"too many ids"}`}
+			}
+			id := req.path[strings.LastIndex(req.path, "/")+1:]
+			number, _ := strconv.Atoi(strings.TrimPrefix(id, "tt"))
+			return mockResponse{body: movieBody(id, number, float64(number))}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		if req.method == http.MethodPost {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"error":"too many ids"}`)
-			return
+		answers := lookupAll(t, client, "imdb", "tt0000001", "tt0000002")
+		for _, id := range []string{"tt0000001", "tt0000002"} {
+			if answers[id] == nil {
+				t.Fatalf("%s got no answer after the batch was refused", id)
+			}
 		}
-		id := req.path[strings.LastIndex(req.path, "/")+1:]
-		number, _ := strconv.Atoi(strings.TrimPrefix(id, "tt"))
-		_, _ = io.WriteString(w, movieBody(id, number, float64(number)))
+
+		// First burst: 1 refused POST, then 2 single GETs.
+		first := transport.seen()
+		var posts, gets int
+		for _, req := range first {
+			if req.method == http.MethodPost {
+				posts++
+			} else {
+				gets++
+			}
+		}
+		if posts != 1 || gets != 2 {
+			t.Fatalf("made %d POST and %d GET, want one refused batch then two singles", posts, gets)
+		}
+
+		// Second burst: limit is remembered as 1, so no POST is attempted.
+		lookupAll(t, client, "imdb", "tt0000003", "tt0000004")
+		second := transport.seen()[len(first):]
+		if len(second) != 2 || second[0].method != http.MethodGet || second[1].method != http.MethodGet {
+			t.Fatalf("second burst requests = %+v, want two GETs with no refused POST", second)
+		}
 	})
-	client := api.client(time.Second)
-
-	answers := fetchAll(t, client, "imdb", "tt0000001", "tt0000002")
-
-	for _, id := range []string{"tt0000001", "tt0000002"} {
-		if answers[id] == nil {
-			t.Fatalf("%s got no answer after the batch was refused", id)
-		}
-	}
-	var posts, gets int
-	for _, req := range api.seen() {
-		if req.method == http.MethodPost {
-			posts++
-		} else {
-			gets++
-		}
-	}
-	if posts != 1 || gets != 2 {
-		t.Fatalf("made %d POST and %d GET, want one refused batch then two singles", posts, gets)
-	}
-
-	client.batchMu.Lock()
-	limit := client.batchLimitLocked(batchKey{idProvider: "imdb", mediaType: "movie"})
-	client.batchMu.Unlock()
-	if limit != 1 {
-		t.Fatalf("batch limit = %d, want 1 after a two-ID batch was refused", limit)
-	}
 }
 
 func TestFailedBatchReportsTheOutageWithoutRetrying(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusBadGateway, "")
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		w.WriteHeader(http.StatusBadGateway)
-	})
-	client := api.client(time.Second)
+		errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003")
 
-	errs := fetchAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003")
-
-	if requests := api.seen(); len(requests) != 1 {
-		t.Fatalf("made %d requests, want the one failed batch and no retries during an outage", len(requests))
-	}
-	for id, err := range errs {
-		if !errors.Is(err, ErrUnavailable) {
-			t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+		if requests := transport.seen(); len(requests) != 1 {
+			t.Fatalf("made %d requests, want the one failed batch and no retries during an outage", len(requests))
 		}
-	}
+		for id, err := range errs {
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+			}
+		}
+	})
 }
 
 // TestFullQueueSendsBeforeTheWindowEnds keeps a large burst from waiting out
 // the window once a batch is as big as it can be.
 func TestFullQueueSendsBeforeTheWindowEnds(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method == http.MethodPost && len(req.ids) > 2 {
+				return mockResponse{status: http.StatusBadRequest, body: `{"error":"too many ids"}`}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		_, _ = io.WriteString(w, "[]")
+		// Lower the route's learned batch limit to 2 organically.
+		lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+
+		// Refill the rate limiter burst before timing the full-queue flush.
+		time.Sleep(time.Second)
+
+		start := time.Now()
+		lookupAll(t, client, "imdb", "tt0000005", "tt0000006")
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("full batch waited %v, want immediate flush before the %v window", elapsed, defaultBatchWindow)
+		}
 	})
-	client := api.client(time.Hour)
-	client.lowerBatchLimit(batchKey{idProvider: "imdb", mediaType: "movie"}, 2)
-
-	done := make(chan struct{})
-	go func() {
-		fetchAll(t, client, "imdb", "tt0000001", "tt0000002")
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a full batch waited for the window")
-	}
 }
 
 // TestCallerCancellationDoesNotStrandOthers checks that one host call giving
 // up returns promptly and leaves its batch partners with their answers.
 func TestCallerCancellationDoesNotStrandOthers(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{body: "[" + movieBody("tt0000001", 1, 1.1) + "," + movieBody("tt0000002", 2, 2.2) + "]"}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		_, _ = io.WriteString(w, "["+movieBody("tt0000001", 1, 1.1)+","+movieBody("tt0000002", 2, 2.2)+"]")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelled := make(chan error, 1)
+		go func() {
+			_, err := client.GetMetadata(ctx, Request{
+				ExternalIDs: map[string]string{"imdb": "tt0000001"},
+				ContentType: "movie",
+			})
+			cancelled <- err
+		}()
+		synctest.Wait()
+		cancel()
+
+		if err := <-cancelled; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled caller got %v, want context.Canceled", err)
+		}
+
+		result, err := client.GetMetadata(context.Background(), Request{
+			ExternalIDs: map[string]string{"imdb": "tt0000002"},
+			ContentType: "movie",
+		})
+		synctest.Wait()
+		if err != nil || resultIMDB(result) != 2.2 {
+			t.Fatalf("partner got (%+v, %v), want its answer", result, err)
+		}
 	})
-	client := api.client(200 * time.Millisecond)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancelled := make(chan error, 1)
-	go func() {
-		_, err := client.FetchMedia(ctx, "imdb", "movie", "tt0000001")
-		cancelled <- err
-	}()
-	time.Sleep(20 * time.Millisecond)
-	cancel()
-
-	if err := <-cancelled; err != context.Canceled {
-		t.Fatalf("cancelled caller got %v, want context.Canceled", err)
-	}
-
-	response, err := client.FetchMedia(context.Background(), "imdb", "movie", "tt0000002")
-	if err != nil || imdbRating(response) != 2.2 {
-		t.Fatalf("partner got (%+v, %v), want its answer", response, err)
-	}
 }
 
 // TestBatchSizeRefusalLowersTheLimit: an account that allows at most two IDs
@@ -458,64 +413,162 @@ func TestCallerCancellationDoesNotStrandOthers(t *testing.T) {
 // the evidence the refusal was about size, so the route remembers two.
 func TestBatchSizeRefusalLowersTheLimit(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method == http.MethodPost && len(req.ids) > 2 {
+				return mockResponse{status: http.StatusBadRequest, body: `{"error":"too many ids"}`}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		if req.method == http.MethodPost && len(req.ids) > 2 {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"error":"too many ids"}`)
-			return
+		answers := lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+		for id, result := range answers {
+			if result == nil {
+				t.Fatalf("%s got no answer", id)
+			}
 		}
-		var elements []string
-		for _, id := range req.ids {
-			text := id.(string)
-			number, _ := strconv.Atoi(strings.TrimPrefix(text, "tt"))
-			elements = append(elements, movieBody(text, number, float64(number)))
+		first := transport.seen()
+		if len(first) != 3 {
+			t.Fatalf("made %d requests, want the refused batch of four and two batches of two", len(first))
 		}
-		_, _ = io.WriteString(w, "["+strings.Join(elements, ",")+"]")
+
+		// Subsequent burst of four goes out directly as two batches of two.
+		lookupAll(t, client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
+		second := transport.seen()[len(first):]
+		if len(second) != 2 || len(second[0].ids) != 2 || len(second[1].ids) != 2 {
+			t.Fatalf("second burst requests = %+v, want two batches of two", second)
+		}
 	})
-	client := api.client(time.Second)
-
-	answers := fetchAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
-
-	for id, response := range answers {
-		if response == nil {
-			t.Fatalf("%s got no answer", id)
-		}
-	}
-	if got := len(api.seen()); got != 3 {
-		t.Fatalf("made %d requests, want the refused batch of four and two batches of two", got)
-	}
-	client.batchMu.Lock()
-	limit := client.batchLimitLocked(batchKey{idProvider: "imdb", mediaType: "movie"})
-	client.batchMu.Unlock()
-	if limit != 2 {
-		t.Fatalf("batch limit = %d, want 2", limit)
-	}
 }
 
 // TestLoweredBatchLimitLapses: a lowered limit, possibly from a transient
 // refusal, must not keep batching small until the plugin restarts.
 func TestLoweredBatchLimitLapses(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var rejectLarge bool = true
+		var mu sync.Mutex
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			mu.Lock()
+			reject := rejectLarge
+			mu.Unlock()
+			if reject && req.method == http.MethodPost && len(req.ids) > 2 {
+				return mockResponse{status: http.StatusBadRequest, body: `{"error":"too many ids"}`}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client := transport.client("test-key")
 
-	clock := &fakeClock{now: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)}
-	client := NewClient()
-	client.now = clock.Now
-	key := batchKey{idProvider: "imdb", mediaType: "movie"}
-	limit := func() int {
-		client.batchMu.Lock()
-		defer client.batchMu.Unlock()
-		return client.batchLimitLocked(key)
-	}
+		// Lower limit to 2.
+		lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
 
-	client.lowerBatchLimit(key, 1)
-	clock.Advance(batchLimitTTL - time.Second)
-	if got := limit(); got != 1 {
-		t.Fatalf("batch limit just before the lapse = %d, want 1", got)
-	}
-	clock.Advance(time.Second)
-	if got := limit(); got != maxBatchSize {
-		t.Fatalf("batch limit after a day = %d, want %d", got, maxBatchSize)
+		mu.Lock()
+		rejectLarge = false
+		mu.Unlock()
+
+		// Just before batchLimitTTL lapses, a burst of 4 still splits into 2+2.
+		time.Sleep(batchLimitTTL - time.Minute)
+		beforeLapse := len(transport.seen())
+		lookupAll(t, client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
+		if got := transport.seen()[beforeLapse:]; len(got) != 2 {
+			t.Fatalf("just before lapse sent %d requests, want 2 batches of 2", len(got))
+		}
+
+		// After batchLimitTTL lapses, a burst of 4 goes out as one batch again.
+		time.Sleep(2 * time.Minute)
+		afterLapse := len(transport.seen())
+		lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+		if got := transport.seen()[afterLapse:]; len(got) != 1 || len(got[0].ids) != 4 {
+			t.Fatalf("after lapse sent %+v, want one batch of 4", got)
+		}
+	})
+}
+
+// TestNewAPIKeyResetsBatchLimits: batch size caps belong to the account tier,
+// so switching to a different key forgets previously lowered limits.
+func TestNewAPIKeyResetsBatchLimits(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.apiKey == "free-key" && req.method == http.MethodPost && len(req.ids) > 2 {
+				return mockResponse{status: http.StatusBadRequest, body: `{"error":"too many ids"}`}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client := transport.client("free-key")
+
+		lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+		beforeUpgrade := len(transport.seen())
+
+		// Re-saving the same key keeps the learned limit of two.
+		client.SetAPIKey("free-key")
+		lookupAll(t, client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
+		sameKey := transport.seen()[beforeUpgrade:]
+		if len(sameKey) != 2 {
+			t.Fatalf("re-saving same key sent %d requests, want 2 batches of 2", len(sameKey))
+		}
+
+		// Switching to a supporter key resets the limit so all four go in one POST.
+		beforeSwitch := len(transport.seen())
+		client.SetAPIKey("supporter-key")
+		answers := lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+		for id, result := range answers {
+			if result == nil {
+				t.Fatalf("%s got no answer after key upgrade", id)
+			}
+		}
+		afterSwitch := transport.seen()[beforeSwitch:]
+		if len(afterSwitch) != 1 || len(afterSwitch[0].ids) != 4 {
+			t.Fatalf("after key upgrade sent %+v, want one batch of four", afterSwitch)
+		}
+	})
+}
+
+// TestClearingAPIKeyDuringBatchWindowSendsNoRequest guards against revoking
+// the key while single or batched lookups are waiting in the batch window.
+func TestClearingAPIKeyDuringBatchWindowSendsNoRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		ids  []string
+	}{
+		{name: "single lookup", ids: []string{"tt0073195"}},
+		{name: "batched lookups", ids: []string{"tt0000001", "tt0000002"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				transport := newStaticTransport(http.StatusOK, movieBody("tt0073195", 578, 8.1))
+				client := transport.client("test-key")
+
+				outcomes := make(chan metadataOutcome, len(tt.ids))
+				for _, id := range tt.ids {
+					go func() {
+						result, err := client.GetMetadata(context.Background(), Request{
+							ExternalIDs: map[string]string{"imdb": id},
+							ContentType: "movie",
+						})
+						outcomes <- metadataOutcome{result: result, err: err}
+					}()
+				}
+
+				synctest.Wait()
+				client.SetAPIKey("")
+
+				for range tt.ids {
+					outcome := <-outcomes
+					if outcome.result != nil || !errors.Is(outcome.err, ErrNotConfigured) {
+						t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrNotConfigured)", outcome.result, outcome.err)
+					}
+				}
+				synctest.Wait()
+				if got := len(transport.seen()); got != 0 {
+					t.Fatalf("made %d request(s) after clearing key mid-window, want none", got)
+				}
+			})
+		})
 	}
 }
 
@@ -524,47 +577,47 @@ func TestLoweredBatchLimitLapses(t *testing.T) {
 // keep batching, because the refusals were never about size.
 func TestOneBadIDDoesNotTurnBatchingOff(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const bad = "tt0000004"
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method == http.MethodGet {
+				if strings.HasSuffix(req.path, bad) {
+					return mockResponse{status: http.StatusBadRequest}
+				}
+				id := req.path[strings.LastIndex(req.path, "/")+1:]
+				return mockResponse{body: movieBody(id, 1, 1)}
+			}
+			var elements []string
+			for _, id := range req.ids {
+				if id == bad {
+					return mockResponse{status: http.StatusBadRequest}
+				}
+				elements = append(elements, movieBody(id.(string), 1, 1))
+			}
+			return mockResponse{body: "[" + strings.Join(elements, ",") + "]"}
+		})
+		client := transport.client("test-key")
 
-	const bad = "tt0000004"
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		if req.method == http.MethodGet {
-			if strings.HasSuffix(req.path, bad) {
-				w.WriteHeader(http.StatusBadRequest)
-				return
+		outcomes := lookupAllOutcomes(client, "imdb", "tt0000001", "tt0000002", "tt0000003", bad)
+
+		for _, id := range []string{"tt0000001", "tt0000002", "tt0000003"} {
+			if outcomes[id].result == nil || outcomes[id].err != nil {
+				t.Fatalf("%s = (%+v, %v), want its answer", id, outcomes[id].result, outcomes[id].err)
 			}
-			id := req.path[strings.LastIndex(req.path, "/")+1:]
-			_, _ = io.WriteString(w, movieBody(id, 1, 1))
-			return
 		}
-		var elements []string
-		for _, id := range req.ids {
-			if id == bad {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			elements = append(elements, movieBody(id.(string), 1, 1))
+		// The refusal is this title's alone, and says so.
+		if outcomes[bad].result != nil || !errors.Is(outcomes[bad].err, ErrUnusableAnswer) {
+			t.Fatalf("%s = (%+v, %v), want ErrUnusableAnswer", bad, outcomes[bad].result, outcomes[bad].err)
 		}
-		_, _ = io.WriteString(w, "["+strings.Join(elements, ",")+"]")
+
+		// Subsequent burst of four good IDs still goes out as one batch.
+		beforeNext := len(transport.seen())
+		lookupAll(t, client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
+		next := transport.seen()[beforeNext:]
+		if len(next) != 1 || len(next[0].ids) != 4 {
+			t.Fatalf("next burst requests = %+v, want one batch of four: one bad ID must not shrink the route", next)
+		}
 	})
-	client := api.client(time.Second)
-
-	results := fetchAllResults(client, "imdb", "tt0000001", "tt0000002", "tt0000003", bad)
-
-	for _, id := range []string{"tt0000001", "tt0000002", "tt0000003"} {
-		if results[id].response == nil || results[id].err != nil {
-			t.Fatalf("%s = (%+v, %v), want its answer", id, results[id].response, results[id].err)
-		}
-	}
-	// The refusal is this title's alone, and says so.
-	if results[bad].response != nil || !errors.Is(results[bad].err, ErrUnusableAnswer) {
-		t.Fatalf("%s = (%+v, %v), want ErrUnusableAnswer", bad, results[bad].response, results[bad].err)
-	}
-	client.batchMu.Lock()
-	limit := client.batchLimitLocked(batchKey{idProvider: "imdb", mediaType: "movie"})
-	client.batchMu.Unlock()
-	if limit != maxBatchSize {
-		t.Fatalf("batch limit = %d, want %d: one bad ID must not shrink the route", limit, maxBatchSize)
-	}
 }
 
 // TestInBandQuotaErrorOnABatchPausesWithoutSplitting: MDBList can report the
@@ -572,30 +625,50 @@ func TestOneBadIDDoesNotTurnBatchingOff(t *testing.T) {
 // request per half for nothing.
 func TestInBandQuotaErrorOnABatchPausesWithoutSplitting(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var failQuota bool = true
+		var mu sync.Mutex
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			mu.Lock()
+			fail := failQuota
+			mu.Unlock()
+			if fail {
+				return mockResponse{body: `{"error":"Daily API limit exceeded!"}`}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		_, _ = io.WriteString(w, `{"error":"Daily API limit exceeded!"}`)
-	})
-	client := api.client(time.Second)
-
-	for id, err := range fetchAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
-		if !errors.Is(err, ErrQuotaExhausted) {
-			t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
+		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
+			if !errors.Is(err, ErrQuotaExhausted) {
+				t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
+			}
 		}
-	}
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want only the one batch", got)
+		}
 
-	if got := len(api.seen()); got != 1 {
-		t.Fatalf("made %d requests, want only the one batch", got)
-	}
-	if !client.coolingDown() {
-		t.Fatal("client is not paused after an in-band quota error")
-	}
-	client.batchMu.Lock()
-	limit := client.batchLimitLocked(batchKey{idProvider: "imdb", mediaType: "movie"})
-	client.batchMu.Unlock()
-	if limit != maxBatchSize {
-		t.Fatalf("batch limit = %d, want %d", limit, maxBatchSize)
-	}
+		// While paused, another lookup spends no request.
+		if _, err := client.GetMetadata(context.Background(), Request{
+			ExternalIDs: map[string]string{"imdb": "tt0000004"},
+			ContentType: "movie",
+		}); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("paused lookup error = %v, want ErrQuotaExhausted", err)
+		}
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests while paused, want 1", got)
+		}
+
+		// After the daily reset, batching is still intact (limit was not lowered).
+		mu.Lock()
+		failQuota = false
+		mu.Unlock()
+		time.Sleep(24*time.Hour + time.Minute)
+		lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003")
+		if after := transport.seen()[1:]; len(after) != 1 || len(after[0].ids) != 3 {
+			t.Fatalf("after reset sent %+v, want one batch of three", after)
+		}
+	})
 }
 
 // TestInBandErrorOnABatchIsAnOutage: an error object answering a whole batch
@@ -603,46 +676,161 @@ func TestInBandQuotaErrorOnABatchPausesWithoutSplitting(t *testing.T) {
 // nothing is split or paused.
 func TestInBandErrorOnABatchIsAnOutage(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusOK, `{"error":"Something went wrong"}`)
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		_, _ = io.WriteString(w, `{"error":"Something went wrong"}`)
-	})
-	client := api.client(time.Second)
-
-	for id, err := range fetchAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
-		if !errors.Is(err, ErrUnavailable) {
-			t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+			}
 		}
-	}
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want only the one batch", got)
+		}
 
-	if got := len(api.seen()); got != 1 {
-		t.Fatalf("made %d requests, want only the one batch", got)
-	}
-	if client.coolingDown() {
-		t.Fatal("client paused after an error that names no limit")
-	}
+		// Not paused: a subsequent lookup still reaches MDBList.
+		if _, err := client.GetMetadata(context.Background(), Request{
+			ExternalIDs: map[string]string{"imdb": "tt0000004"},
+			ContentType: "movie",
+		}); !errors.Is(err, ErrUnusableAnswer) {
+			t.Fatalf("follow-up lookup error = %v, want ErrUnusableAnswer", err)
+		}
+		synctest.Wait()
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests, want 2 (client must not pause on non-limit errors)", got)
+		}
+	})
+}
+
+// TestNonJSONBatch200IsOutageWithoutSplitting guards against an upstream HTML
+// error page on HTTP 200 triggering recursive splitting into N requests.
+func TestNonJSONBatch200IsOutageWithoutSplitting(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusOK, `<html><body>upstream error</body></html>`)
+		client := transport.client("test-key")
+
+		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+			}
+		}
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want 1 (non-JSON 200 must not split)", got)
+		}
+	})
+}
+
+// TestBatchElementErrorsAreNotDroppedAsNotFound verifies that malformed
+// elements or per-element error objects inside a batch array surface errors
+// instead of being silently cached as "title unknown".
+func TestBatchElementErrorsAreNotDroppedAsNotFound(t *testing.T) {
+	t.Parallel()
+
+	t.Run("per-element error object reports unusable answer for that title only", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := newStaticTransport(http.StatusOK, "["+
+				movieBody("tt0000001", 1, 8.1)+","+
+				`{"ids":{"imdb":"tt0000002"},"error":"title error"}`+"]")
+			client := transport.client("test-key")
+
+			outcomes := lookupAllOutcomes(client, "imdb", "tt0000001", "tt0000002")
+			if outcomes["tt0000001"].err != nil || resultIMDB(outcomes["tt0000001"].result) != 8.1 {
+				t.Fatalf("tt0000001 = (%+v, %v), want valid sibling result", outcomes["tt0000001"].result, outcomes["tt0000001"].err)
+			}
+			if outcomes["tt0000002"].result != nil || !errors.Is(outcomes["tt0000002"].err, ErrUnusableAnswer) {
+				t.Fatalf("tt0000002 = (%+v, %v), want ErrUnusableAnswer", outcomes["tt0000002"].result, outcomes["tt0000002"].err)
+			}
+		})
+	})
+
+	t.Run("unattributable non-object element falls back to single lookup without re-asking answered or explicit not-found siblings", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+				if req.method == http.MethodGet {
+					return mockResponse{body: `[]`}
+				}
+				return mockResponse{body: "[" +
+					movieBody("tt0000001", 1, 8.1) + "," +
+					`{"ids":{"imdb":"tt0000003"},"response":false}` + "," +
+					`123` + "]"}
+			})
+			client := transport.client("test-key")
+
+			outcomes := lookupAllOutcomes(client, "imdb", "tt0000001", "tt0000002", "tt0000003")
+			if outcomes["tt0000001"].err != nil || resultIMDB(outcomes["tt0000001"].result) != 8.1 {
+				t.Fatalf("tt0000001 = (%+v, %v), want valid sibling result", outcomes["tt0000001"].result, outcomes["tt0000001"].err)
+			}
+			if outcomes["tt0000002"].result != nil || !errors.Is(outcomes["tt0000002"].err, ErrUnusableAnswer) {
+				t.Fatalf("tt0000002 = (%+v, %v), want ErrUnusableAnswer", outcomes["tt0000002"].result, outcomes["tt0000002"].err)
+			}
+			if outcomes["tt0000003"].result != nil || outcomes["tt0000003"].err != nil {
+				t.Fatalf("tt0000003 = (%+v, %v), want (nil, nil) for explicit response:false", outcomes["tt0000003"].result, outcomes["tt0000003"].err)
+			}
+			// Only tt0000002 is looked up singly; tt0000001 and explicit not-found tt0000003 are not re-asked.
+			if got := len(transport.seen()); got != 2 {
+				t.Fatalf("made %d requests, want 1 batch + 1 single fallback", got)
+			}
+		})
+	})
+
+	t.Run("per-element quota error pauses client and surfaces ErrQuotaExhausted", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := newStaticTransport(http.StatusOK, "["+
+				movieBody("tt0000001", 1, 8.1)+","+
+				`{"error":"API request limit reached"}`+"]")
+			client := transport.client("test-key")
+
+			outcomes := lookupAllOutcomes(client, "imdb", "tt0000001", "tt0000002")
+			if outcomes["tt0000001"].err != nil || resultIMDB(outcomes["tt0000001"].result) != 8.1 {
+				t.Fatalf("tt0000001 = (%+v, %v), want valid sibling result", outcomes["tt0000001"].result, outcomes["tt0000001"].err)
+			}
+			if !errors.Is(outcomes["tt0000002"].err, ErrQuotaExhausted) {
+				t.Fatalf("tt0000002 error = %v, want ErrQuotaExhausted", outcomes["tt0000002"].err)
+			}
+			if _, err := client.GetMetadata(context.Background(), Request{
+				ExternalIDs: map[string]string{"imdb": "tt0000003"},
+				ContentType: "movie",
+			}); !errors.Is(err, ErrQuotaExhausted) {
+				t.Fatalf("follow-up error = %v, want ErrQuotaExhausted while paused", err)
+			}
+			if got := len(transport.seen()); got != 1 {
+				t.Fatalf("made %d requests, want 1", got)
+			}
+		})
+	})
 }
 
 func TestBatch429PausesTheClient(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{
+				status:  http.StatusTooManyRequests,
+				headers: http.Header{"Retry-After": []string{"120"}},
+				body:    `{"error":"API rate limit exceeded!"}`,
+			}
+		})
+		client := transport.client("test-key")
 
-	api := newScriptedAPI(t, func(w http.ResponseWriter, req recordedRequest) {
-		w.Header().Set("Retry-After", "120")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"error":"API rate limit exceeded!"}`)
-	})
-	client := api.client(time.Second)
-
-	for id, err := range fetchAllErrors(t, client, "imdb", "tt0000001", "tt0000002") {
-		if !errors.Is(err, ErrQuotaExhausted) {
-			t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
+		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002") {
+			if !errors.Is(err, ErrQuotaExhausted) {
+				t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
+			}
 		}
-	}
-	if _, err := client.FetchMedia(context.Background(), "imdb", "movie", "tt0000003"); !errors.Is(err, ErrQuotaExhausted) {
-		t.Fatalf("paused lookup error = %v, want ErrQuotaExhausted", err)
-	}
+		if _, err := client.GetMetadata(context.Background(), Request{
+			ExternalIDs: map[string]string{"imdb": "tt0000003"},
+			ContentType: "movie",
+		}); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("paused lookup error = %v, want ErrQuotaExhausted", err)
+		}
 
-	if got := len(api.seen()); got != 1 {
-		t.Fatalf("made %d requests, want the one refused batch and nothing while paused", got)
-	}
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want the one refused batch and nothing while paused", got)
+		}
+	})
 }

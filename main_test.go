@@ -2,13 +2,15 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"unicode/utf8"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -17,7 +19,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
-	"github.com/Silo-Server/silo-plugin-metadata-mdblist/metadata"
 	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
 )
 
@@ -45,24 +46,17 @@ func mustStruct(t *testing.T, value map[string]any) *structpb.Struct {
 	return result
 }
 
-// newServers wires the metadata server main() serves, pointed at a fake
-// MDBList. Settings reach it through configure, the callback main() hands the
-// SDK's Runtime server, so the tests call it the way Runtime.Configure does.
-// This is as close as a unit test gets to the way the host calls the plugin.
-func newServers(t *testing.T, status int, body string) (*metadataServer, *fakeAPI) {
-	t.Helper()
-
-	api := newFakeAPI(t, status, body)
-
-	client := provider.NewClient()
-	client.SetBaseURL(api.server.URL)
-
+// newServers wires the metadata server main() serves, backed by an in-memory
+// mock transport. Settings reach it through configure, the callback main()
+// hands the SDK's Runtime server, so the tests call it the way
+// Runtime.Configure does.
+func newServers(status int, body string) (*metadataServer, *fakeAPI) {
+	api := &fakeAPI{status: status, body: body}
+	client := provider.NewClient(provider.WithTransport(api))
 	return &metadataServer{client: client}, api
 }
 
 type fakeAPI struct {
-	server *httptest.Server
-
 	mu     sync.Mutex
 	paths  []string
 	keys   []string
@@ -70,23 +64,19 @@ type fakeAPI struct {
 	body   string
 }
 
-func newFakeAPI(t *testing.T, status int, body string) *fakeAPI {
-	t.Helper()
+func (a *fakeAPI) RoundTrip(r *http.Request) (*http.Response, error) {
+	a.mu.Lock()
+	a.paths = append(a.paths, r.URL.Path)
+	a.keys = append(a.keys, r.URL.Query().Get("apikey"))
+	status, body := a.status, a.body
+	a.mu.Unlock()
 
-	api := &fakeAPI{status: status, body: body}
-	api.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		api.mu.Lock()
-		api.paths = append(api.paths, r.URL.Path)
-		api.keys = append(api.keys, r.URL.Query().Get("apikey"))
-		status, body := api.status, api.body
-		api.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(api.server.Close)
-	return api
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    r,
+	}, nil
 }
 
 func (a *fakeAPI) requests() (paths, keys []string) {
@@ -100,215 +90,220 @@ func (a *fakeAPI) requests() (paths, keys []string) {
 // the primary provider resolved — and pins the resulting MetadataItem.
 func TestGetMetadataEndToEnd(t *testing.T) {
 	t.Parallel()
+	fixture := fixtureBody(t)
+	synctest.Test(t, func(t *testing.T) {
+		ms, api := newServers(http.StatusOK, fixture)
 
-	ms, api := newServers(t, http.StatusOK, fixtureBody(t))
+		if err := ms.configure(context.Background(), []*pluginv1.ConfigEntry{{
+			Key:   "account",
+			Value: mustStruct(t, map[string]any{"api_key": "secret-key"}),
+		}}); err != nil {
+			t.Fatalf("configure() returned error: %v", err)
+		}
 
-	if err := ms.configure(context.Background(), []*pluginv1.ConfigEntry{{
-		Key:   "account",
-		Value: mustStruct(t, map[string]any{"api_key": "secret-key"}),
-	}}); err != nil {
-		t.Fatalf("configure() returned error: %v", err)
-	}
+		response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+			ItemType:    "movie",
+			ProviderIds: mustStruct(t, map[string]any{"imdb": "tt0073195", "tmdb": "578"}),
+		})
+		synctest.Wait()
+		if err != nil {
+			t.Fatalf("GetMetadata() returned error: %v", err)
+		}
 
-	response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
-		ItemType:    "movie",
-		ProviderIds: mustStruct(t, map[string]any{"imdb": "tt0073195", "tmdb": "578"}),
+		item := response.GetItem()
+		if item == nil {
+			t.Fatal("GetMetadata() returned no item, want the enriched fixture")
+		}
+
+		paths, keys := api.requests()
+		if want := []string{"/tmdb/movie/578"}; !reflect.DeepEqual(paths, want) {
+			t.Fatalf("request paths = %v, want %v", paths, want)
+		}
+		if want := []string{"secret-key"}; !reflect.DeepEqual(keys, want) {
+			t.Fatalf("apikey query values = %v, want %v (Configure must reach the client)", keys, want)
+		}
+
+		if got, want := item.GetItemType(), "movie"; got != want {
+			t.Fatalf("ItemType = %q, want %q", got, want)
+		}
+		if got, want := item.GetContentRating(), "PG"; got != want {
+			t.Fatalf("ContentRating = %q, want %q", got, want)
+		}
+
+		// The host stores these four keys in typed columns (imdb and tmdb out of
+		// 10, rt_critic and rt_audience out of 100). The fixture has no Rotten
+		// Tomatoes audience score, so that key must be absent rather than zero.
+		// "sources" carries the same ratings on a 0-100 scale, plus MDBList's own
+		// score and every other rating the fixture has except Trakt's, for hosts
+		// that store them. Trakt's must not appear.
+		wantRatings := map[string]any{
+			"imdb":      8.1,
+			"tmdb":      7.6,
+			"rt_critic": float64(97),
+			"sources": map[string]any{
+				"imdb":       map[string]any{"score": float64(81), "votes": float64(673852)},
+				"tmdb":       map[string]any{"score": float64(76), "votes": float64(10114)},
+				"rt_critic":  map[string]any{"score": float64(97), "votes": float64(102)},
+				"letterboxd": map[string]any{"score": float64(80), "votes": float64(876082)},
+				"metacritic": map[string]any{"score": float64(87), "votes": float64(21)},
+				"rogerebert": map[string]any{"score": float64(100)},
+				"mdblist":    map[string]any{"score": float64(86)},
+			},
+		}
+		if got := item.GetRatings().AsMap(); !reflect.DeepEqual(got, wantRatings) {
+			t.Fatalf("Ratings = %v, want %v", got, wantRatings)
+		}
+
+		// Fill-empty fields: the host keeps TMDB's value wherever it has one, so
+		// these only land in blanks.
+		if got, want := item.GetYear(), int32(1975); got != want {
+			t.Fatalf("Year = %d, want %d", got, want)
+		}
+		if got, want := item.GetReleaseDate(), "1975-06-20"; got != want {
+			t.Fatalf("ReleaseDate = %q, want %q", got, want)
+		}
+		if got := item.GetFirstAirDate(); got != "" {
+			t.Fatalf("FirstAirDate = %q, want empty for a movie", got)
+		}
+		if got, want := item.GetRuntime(), int32(124); got != want {
+			t.Fatalf("Runtime = %d, want %d", got, want)
+		}
+		if got, want := item.GetOriginalLanguage(), "en"; got != want {
+			t.Fatalf("OriginalLanguage = %q, want %q", got, want)
+		}
+		// The fixture carries "country": "us", but the host unions countries
+		// across providers, so MDBList's would be added to TMDB's.
+		if got := item.GetCountries(); len(got) != 0 {
+			t.Fatalf("Countries = %v, want none", got)
+		}
+		// Keywords would pile up on TMDB's the same way.
+		if _, ok := item.GetMetadata().AsMap()["keywords"]; ok {
+			t.Fatalf("metadata carries keywords: %v", item.GetMetadata().AsMap())
+		}
+		// "released" is a movie's status; the host's status field is a show's.
+		if got := item.GetStatus(); got != "" {
+			t.Fatalf("Status = %q, want empty for a movie", got)
+		}
+
+		// Forward-compatible seam: the advisory age rides in the free-form
+		// metadata Struct until the typed proto fields land.
+		wantMetadata := map[string]any{
+			"advisory_age":    float64(13),
+			"advisory_source": "commonsense",
+		}
+		if got := item.GetMetadata().AsMap(); !reflect.DeepEqual(got, wantMetadata) {
+			t.Fatalf("Metadata = %v, want %v", got, wantMetadata)
+		}
+
+		// Enrichment only: the plugin contributes no identity or descriptive
+		// fields even though the response carries them, so it can never win a
+		// title or overview from the primary provider. Identity matters most: the
+		// host merges a returned ID into the item's durable identity set and hands
+		// it to every later provider, so MDBList's ids object stays unread.
+		if got := item.GetProviderIds(); got != nil {
+			t.Fatalf("ProviderIds = %v, want none from an enrichment-only provider", got.AsMap())
+		}
+		if got := item.GetProviderId(); got != "" {
+			t.Fatalf("ProviderId = %q, want empty from an enrichment-only provider", got)
+		}
+		if got := item.GetTitle(); got != "" {
+			t.Fatalf("Title = %q, want empty for an enrichment-only provider", got)
+		}
+		if got := item.GetOverview(); got != "" {
+			t.Fatalf("Overview = %q, want empty for an enrichment-only provider", got)
+		}
+		if got := item.GetTagline(); got != "" {
+			t.Fatalf("Tagline = %q, want empty for an enrichment-only provider", got)
+		}
+		if got := item.GetPosterPath(); got != "" {
+			t.Fatalf("PosterPath = %q, want empty for an enrichment-only provider", got)
+		}
+		if got := item.GetVideos(); len(got) != 0 {
+			t.Fatalf("Videos = %v, want none: the host accumulates videos, so MDBList's trailer would duplicate TMDB's", got)
+		}
 	})
-	if err != nil {
-		t.Fatalf("GetMetadata() returned error: %v", err)
-	}
-
-	item := response.GetItem()
-	if item == nil {
-		t.Fatal("GetMetadata() returned no item, want the enriched fixture")
-	}
-
-	paths, keys := api.requests()
-	if want := []string{"/tmdb/movie/578"}; !reflect.DeepEqual(paths, want) {
-		t.Fatalf("request paths = %v, want %v", paths, want)
-	}
-	if want := []string{"secret-key"}; !reflect.DeepEqual(keys, want) {
-		t.Fatalf("apikey query values = %v, want %v (Configure must reach the client)", keys, want)
-	}
-
-	if got, want := item.GetItemType(), "movie"; got != want {
-		t.Fatalf("ItemType = %q, want %q", got, want)
-	}
-	if got, want := item.GetContentRating(), "PG"; got != want {
-		t.Fatalf("ContentRating = %q, want %q", got, want)
-	}
-
-	// The host stores these four keys in typed columns (imdb and tmdb out of
-	// 10, rt_critic and rt_audience out of 100). The fixture has no Rotten
-	// Tomatoes audience score, so that key must be absent rather than zero.
-	// "sources" carries the same ratings on a 0-100 scale, plus MDBList's own
-	// score and every other rating the fixture has except Trakt's, for hosts
-	// that store them. Trakt's must not appear.
-	wantRatings := map[string]any{
-		"imdb":      8.1,
-		"tmdb":      7.6,
-		"rt_critic": float64(97),
-		"sources": map[string]any{
-			"imdb":       map[string]any{"score": float64(81), "votes": float64(673852)},
-			"tmdb":       map[string]any{"score": float64(76), "votes": float64(10114)},
-			"rt_critic":  map[string]any{"score": float64(97), "votes": float64(102)},
-			"letterboxd": map[string]any{"score": float64(80), "votes": float64(876082)},
-			"metacritic": map[string]any{"score": float64(87), "votes": float64(21)},
-			"rogerebert": map[string]any{"score": float64(100)},
-			"mdblist":    map[string]any{"score": float64(86)},
-		},
-	}
-	if got := item.GetRatings().AsMap(); !reflect.DeepEqual(got, wantRatings) {
-		t.Fatalf("Ratings = %v, want %v", got, wantRatings)
-	}
-
-	// Fill-empty fields: the host keeps TMDB's value wherever it has one, so
-	// these only land in blanks.
-	if got, want := item.GetYear(), int32(1975); got != want {
-		t.Fatalf("Year = %d, want %d", got, want)
-	}
-	if got, want := item.GetReleaseDate(), "1975-06-20"; got != want {
-		t.Fatalf("ReleaseDate = %q, want %q", got, want)
-	}
-	if got := item.GetFirstAirDate(); got != "" {
-		t.Fatalf("FirstAirDate = %q, want empty for a movie", got)
-	}
-	if got, want := item.GetRuntime(), int32(124); got != want {
-		t.Fatalf("Runtime = %d, want %d", got, want)
-	}
-	if got, want := item.GetOriginalLanguage(), "en"; got != want {
-		t.Fatalf("OriginalLanguage = %q, want %q", got, want)
-	}
-	// The fixture carries "country": "us", but the host unions countries
-	// across providers, so MDBList's would be added to TMDB's.
-	if got := item.GetCountries(); len(got) != 0 {
-		t.Fatalf("Countries = %v, want none", got)
-	}
-	// Keywords would pile up on TMDB's the same way.
-	if _, ok := item.GetMetadata().AsMap()["keywords"]; ok {
-		t.Fatalf("metadata carries keywords: %v", item.GetMetadata().AsMap())
-	}
-	// "released" is a movie's status; the host's status field is a show's.
-	if got := item.GetStatus(); got != "" {
-		t.Fatalf("Status = %q, want empty for a movie", got)
-	}
-
-	// Forward-compatible seam: the advisory age rides in the free-form
-	// metadata Struct until the typed proto fields land.
-	wantMetadata := map[string]any{
-		"advisory_age":    float64(13),
-		"advisory_source": "commonsense",
-	}
-	if got := item.GetMetadata().AsMap(); !reflect.DeepEqual(got, wantMetadata) {
-		t.Fatalf("Metadata = %v, want %v", got, wantMetadata)
-	}
-
-	// Enrichment only: the plugin contributes no identity or descriptive
-	// fields even though the response carries them, so it can never win a
-	// title or overview from the primary provider. Identity matters most: the
-	// host merges a returned ID into the item's durable identity set and hands
-	// it to every later provider, so MDBList's ids object stays unread.
-	if got := item.GetProviderIds(); got != nil {
-		t.Fatalf("ProviderIds = %v, want none from an enrichment-only provider", got.AsMap())
-	}
-	if got := item.GetProviderId(); got != "" {
-		t.Fatalf("ProviderId = %q, want empty from an enrichment-only provider", got)
-	}
-	if got := item.GetTitle(); got != "" {
-		t.Fatalf("Title = %q, want empty for an enrichment-only provider", got)
-	}
-	if got := item.GetOverview(); got != "" {
-		t.Fatalf("Overview = %q, want empty for an enrichment-only provider", got)
-	}
-	if got := item.GetTagline(); got != "" {
-		t.Fatalf("Tagline = %q, want empty for an enrichment-only provider", got)
-	}
-	if got := item.GetPosterPath(); got != "" {
-		t.Fatalf("PosterPath = %q, want empty for an enrichment-only provider", got)
-	}
-	if got := item.GetVideos(); len(got) != 0 {
-		t.Fatalf("Videos = %v, want none: the host accumulates videos, so MDBList's trailer would duplicate TMDB's", got)
-	}
 }
 
 func TestGetMetadataForSeriesEndToEnd(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		body := `{"title":"Breaking Bad","type":"show","certification":"TV-MA","commonsense":false,` +
+			`"age_rating":16,"ids":{"imdb":"tt0903747","tmdb":1396,"tvdb":81189},` +
+			`"year":2008,"released":"2008-01-20","runtime":2700,"status":"Ended","language":"en","country":"us",` +
+			`"ratings":[{"source":"imdb","value":9.5,"score":95},{"source":"tmdb","value":89,"score":89},` +
+			`{"source":"tomatoes","value":96,"score":96},{"source":"popcorn","value":97,"score":97}]}`
 
-	body := `{"title":"Breaking Bad","type":"show","certification":"TV-MA","commonsense":false,` +
-		`"age_rating":16,"ids":{"imdb":"tt0903747","tmdb":1396,"tvdb":81189},` +
-		`"year":2008,"released":"2008-01-20","runtime":2700,"status":"Ended","language":"en","country":"us",` +
-		`"ratings":[{"source":"imdb","value":9.5,"score":95},{"source":"tmdb","value":89,"score":89},` +
-		`{"source":"tomatoes","value":96,"score":96},{"source":"popcorn","value":97,"score":97}]}`
+		ms, api := newServers(http.StatusOK, body)
+		ms.client.SetAPIKey("k")
 
-	ms, api := newServers(t, http.StatusOK, body)
-	ms.client.SetAPIKey("k")
+		response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+			ItemType:    "series",
+			ProviderIds: mustStruct(t, map[string]any{"tmdb": "1396"}),
+		})
+		synctest.Wait()
+		if err != nil {
+			t.Fatalf("GetMetadata() returned error: %v", err)
+		}
 
-	response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
-		ItemType:    "series",
-		ProviderIds: mustStruct(t, map[string]any{"tmdb": "1396"}),
+		item := response.GetItem()
+		if item == nil {
+			t.Fatal("GetMetadata() returned no item")
+		}
+
+		paths, _ := api.requests()
+		if want := []string{"/tmdb/show/1396"}; !reflect.DeepEqual(paths, want) {
+			t.Fatalf("request paths = %v, want %v", paths, want)
+		}
+		if got, want := item.GetItemType(), "series"; got != want {
+			t.Fatalf("ItemType = %q, want %q", got, want)
+		}
+		if got, want := item.GetContentRating(), "TV-MA"; got != want {
+			t.Fatalf("ContentRating = %q, want %q", got, want)
+		}
+
+		wantRatings := map[string]any{
+			"imdb":        9.5,
+			"tmdb":        8.9,
+			"rt_critic":   float64(96),
+			"rt_audience": float64(97),
+			"sources": map[string]any{
+				"imdb":        map[string]any{"score": float64(95)},
+				"tmdb":        map[string]any{"score": float64(89)},
+				"rt_critic":   map[string]any{"score": float64(96)},
+				"rt_audience": map[string]any{"score": float64(97)},
+			},
+		}
+		if got := item.GetRatings().AsMap(); !reflect.DeepEqual(got, wantRatings) {
+			t.Fatalf("Ratings = %v, want %v", got, wantRatings)
+		}
+
+		// A show's first air date goes to first_air_date and its status through;
+		// its runtime is a whole-series figure, not per episode, so it stays out.
+		if got, want := item.GetFirstAirDate(), "2008-01-20"; got != want {
+			t.Fatalf("FirstAirDate = %q, want %q", got, want)
+		}
+		if got := item.GetReleaseDate(); got != "" {
+			t.Fatalf("ReleaseDate = %q, want empty for a show", got)
+		}
+		if got := item.GetRuntime(); got != 0 {
+			t.Fatalf("Runtime = %d, want 0 for a show", got)
+		}
+		if got, want := item.GetStatus(), "Ended"; got != want {
+			t.Fatalf("Status = %q, want %q", got, want)
+		}
+
+		wantMetadata := map[string]any{"advisory_age": float64(16), "advisory_source": "mdblist"}
+		if got := item.GetMetadata().AsMap(); !reflect.DeepEqual(got, wantMetadata) {
+			t.Fatalf("Metadata = %v, want %v", got, wantMetadata)
+		}
+
+		// The response maps this series to imdb tt0903747 and tvdb 81189, neither
+		// of which the request carried. Inventing them would give the host an
+		// unverified identity to persist and to hand to lower-priority providers.
+		if got := item.GetProviderIds(); got != nil {
+			t.Fatalf("ProviderIds = %v, want none from an enrichment-only provider", got.AsMap())
+		}
 	})
-	if err != nil {
-		t.Fatalf("GetMetadata() returned error: %v", err)
-	}
-
-	item := response.GetItem()
-	if item == nil {
-		t.Fatal("GetMetadata() returned no item")
-	}
-
-	paths, _ := api.requests()
-	if want := []string{"/tmdb/show/1396"}; !reflect.DeepEqual(paths, want) {
-		t.Fatalf("request paths = %v, want %v", paths, want)
-	}
-	if got, want := item.GetItemType(), "series"; got != want {
-		t.Fatalf("ItemType = %q, want %q", got, want)
-	}
-	if got, want := item.GetContentRating(), "TV-MA"; got != want {
-		t.Fatalf("ContentRating = %q, want %q", got, want)
-	}
-
-	wantRatings := map[string]any{
-		"imdb":        9.5,
-		"tmdb":        8.9,
-		"rt_critic":   float64(96),
-		"rt_audience": float64(97),
-		"sources": map[string]any{
-			"imdb":        map[string]any{"score": float64(95)},
-			"tmdb":        map[string]any{"score": float64(89)},
-			"rt_critic":   map[string]any{"score": float64(96)},
-			"rt_audience": map[string]any{"score": float64(97)},
-		},
-	}
-	if got := item.GetRatings().AsMap(); !reflect.DeepEqual(got, wantRatings) {
-		t.Fatalf("Ratings = %v, want %v", got, wantRatings)
-	}
-
-	// A show's first air date goes to first_air_date and its status through;
-	// its runtime is a whole-series figure, not per episode, so it stays out.
-	if got, want := item.GetFirstAirDate(), "2008-01-20"; got != want {
-		t.Fatalf("FirstAirDate = %q, want %q", got, want)
-	}
-	if got := item.GetReleaseDate(); got != "" {
-		t.Fatalf("ReleaseDate = %q, want empty for a show", got)
-	}
-	if got := item.GetRuntime(); got != 0 {
-		t.Fatalf("Runtime = %d, want 0 for a show", got)
-	}
-	if got, want := item.GetStatus(), "Ended"; got != want {
-		t.Fatalf("Status = %q, want %q", got, want)
-	}
-
-	wantMetadata := map[string]any{"advisory_age": float64(16), "advisory_source": "mdblist"}
-	if got := item.GetMetadata().AsMap(); !reflect.DeepEqual(got, wantMetadata) {
-		t.Fatalf("Metadata = %v, want %v", got, wantMetadata)
-	}
-
-	// The response maps this series to imdb tt0903747 and tvdb 81189, neither
-	// of which the request carried. Inventing them would give the host an
-	// unverified identity to persist and to hand to lower-priority providers.
-	if got := item.GetProviderIds(); got != nil {
-		t.Fatalf("ProviderIds = %v, want none from an enrichment-only provider", got.AsMap())
-	}
 }
 
 // TestGetMetadataWithoutExternalIDReturnsEmpty is the enrichment-only contract
@@ -317,6 +312,7 @@ func TestGetMetadataForSeriesEndToEnd(t *testing.T) {
 func TestGetMetadataWithoutExternalIDReturnsEmpty(t *testing.T) {
 	t.Parallel()
 
+	fixture := fixtureBody(t)
 	tests := []struct {
 		name        string
 		providerIDs *structpb.Struct
@@ -341,7 +337,7 @@ func TestGetMetadataWithoutExternalIDReturnsEmpty(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			ms, api := newServers(t, http.StatusOK, fixtureBody(t))
+			ms, api := newServers(http.StatusOK, fixture)
 			ms.client.SetAPIKey("k")
 
 			response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
@@ -387,20 +383,22 @@ func TestGetMetadataMapsFailuresToStatuses(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ms, _ := newServers(tt.status, tt.body)
+				ms.client.SetAPIKey(tt.apiKey)
 
-			ms, _ := newServers(t, tt.status, tt.body)
-			ms.client.SetAPIKey(tt.apiKey)
-
-			response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
-				ItemType:    "movie",
-				ProviderIds: mustStruct(t, map[string]any{"imdb": "tt0073195"}),
+				response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+					ItemType:    "movie",
+					ProviderIds: mustStruct(t, map[string]any{"imdb": "tt0073195"}),
+				})
+				synctest.Wait()
+				if got := status.Code(err); got != tt.wantCode {
+					t.Fatalf("GetMetadata() status = %v (%v), want %v", got, err, tt.wantCode)
+				}
+				if response.GetItem() != nil {
+					t.Fatalf("GetMetadata() item = %v, want none", response.GetItem())
+				}
 			})
-			if got := status.Code(err); got != tt.wantCode {
-				t.Fatalf("GetMetadata() status = %v (%v), want %v", got, err, tt.wantCode)
-			}
-			if response.GetItem() != nil {
-				t.Fatalf("GetMetadata() item = %v, want none", response.GetItem())
-			}
 		})
 	}
 }
@@ -410,7 +408,7 @@ func TestGetMetadataMapsFailuresToStatuses(t *testing.T) {
 func TestSearchReturnsNoResults(t *testing.T) {
 	t.Parallel()
 
-	ms, api := newServers(t, http.StatusOK, fixtureBody(t))
+	ms, api := newServers(http.StatusOK, fixtureBody(t))
 
 	for _, req := range []*pluginv1.SearchMetadataRequest{
 		{Query: "Jaws", ItemType: "movie", Year: 1975},
@@ -437,7 +435,7 @@ func TestSearchReturnsNoResults(t *testing.T) {
 func TestUnsupportedRPCsAnswerEmptySuccessfully(t *testing.T) {
 	t.Parallel()
 
-	ms, api := newServers(t, http.StatusOK, fixtureBody(t))
+	ms, api := newServers(http.StatusOK, fixtureBody(t))
 	ctx := context.Background()
 	providerIDs := mustStruct(t, map[string]any{"imdb": "tt0903747", "tmdb": "1396"})
 
@@ -501,13 +499,14 @@ func TestRatingsStruct(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		ratings metadata.Ratings
-		sources map[string]metadata.RatingSource
+		ratings provider.Ratings
+		sources map[string]provider.RatingSource
 		want    map[string]any
+		wantErr bool
 	}{
 		{
 			name:    "all four host keys",
-			ratings: metadata.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97, RTAudience: 89},
+			ratings: provider.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97, RTAudience: 89},
 			want:    map[string]any{"imdb": 8.1, "tmdb": 7.6, "rt_critic": float64(97), "rt_audience": float64(89)},
 		},
 		{
@@ -515,7 +514,7 @@ func TestRatingsStruct(t *testing.T) {
 			// emitted zero would look like a real rating and could displace
 			// nothing while still writing a wrong value.
 			name:    "unset ratings are omitted rather than sent as zero",
-			ratings: metadata.Ratings{RTCritic: 97},
+			ratings: provider.Ratings{RTCritic: 97},
 			want:    map[string]any{"rt_critic": float64(97)},
 		},
 		{
@@ -523,10 +522,10 @@ func TestRatingsStruct(t *testing.T) {
 			// predates it reads only number-valued keys, so the flat four
 			// must stay exactly as they were beside it.
 			name:    "per-source ratings nest under sources",
-			ratings: metadata.Ratings{IMDB: 8.1},
-			sources: map[string]metadata.RatingSource{
-				metadata.RatingSourceIMDB:    {Score: 81, Votes: 673852},
-				metadata.RatingSourceMDBList: {Score: 86},
+			ratings: provider.Ratings{IMDB: 8.1},
+			sources: map[string]provider.RatingSource{
+				provider.RatingSourceIMDB:    {Score: 81, Votes: 673852},
+				provider.RatingSourceMDBList: {Score: 86},
 			},
 			want: map[string]any{
 				"imdb": 8.1,
@@ -538,8 +537,13 @@ func TestRatingsStruct(t *testing.T) {
 		},
 		{
 			name:    "no ratings at all",
-			ratings: metadata.Ratings{},
+			ratings: provider.Ratings{},
 			want:    nil,
+		},
+		{
+			name:    "invalid UTF-8 source key surfaces an encoding error",
+			sources: map[string]provider.RatingSource{"\xff": {Score: 80}},
+			wantErr: true,
 		},
 	}
 
@@ -547,7 +551,16 @@ func TestRatingsStruct(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := ratingsStruct(tt.ratings, tt.sources)
+			result, err := ratingsStruct(tt.ratings, tt.sources)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ratingsStruct() = %v, nil error; want error", result)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ratingsStruct() returned error: %v", err)
+			}
 			if tt.want == nil {
 				if result != nil {
 					t.Fatalf("ratingsStruct() = %v, want nil", result.AsMap())
@@ -569,22 +582,22 @@ func TestMetadataStruct(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		result metadata.MetadataResult
+		result provider.Result
 		want   map[string]any
 	}{
 		{
 			name:   "common sense age",
-			result: metadata.MetadataResult{AdvisoryAge: 13, AdvisorySource: metadata.AdvisorySourceCommonSense},
+			result: provider.Result{AdvisoryAge: 13, AdvisorySource: provider.AdvisorySourceCommonSense},
 			want:   map[string]any{"advisory_age": float64(13), "advisory_source": "commonsense"},
 		},
 		{
 			name:   "mdblist derived age",
-			result: metadata.MetadataResult{AdvisoryAge: 16, AdvisorySource: metadata.AdvisorySourceMDBList},
+			result: provider.Result{AdvisoryAge: 16, AdvisorySource: provider.AdvisorySourceMDBList},
 			want:   map[string]any{"advisory_age": float64(16), "advisory_source": "mdblist"},
 		},
 		{
 			name:   "no advisory age means no metadata struct",
-			result: metadata.MetadataResult{AdvisorySource: metadata.AdvisorySourceCommonSense},
+			result: provider.Result{AdvisorySource: provider.AdvisorySourceCommonSense},
 			want:   nil,
 		},
 	}
@@ -593,7 +606,10 @@ func TestMetadataStruct(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := metadataStruct(&tt.result)
+			result, err := metadataStruct(&tt.result)
+			if err != nil {
+				t.Fatalf("metadataStruct() returned error: %v", err)
+			}
 			if tt.want == nil {
 				if result != nil {
 					t.Fatalf("metadataStruct() = %v, want nil", result.AsMap())
@@ -673,37 +689,40 @@ func TestAPIKeyFromConfig(t *testing.T) {
 // MDBList — rather than through a getter that exists only for the test.
 func TestConfigureClearsTheKey(t *testing.T) {
 	t.Parallel()
+	fixture := fixtureBody(t)
+	synctest.Test(t, func(t *testing.T) {
+		ms, api := newServers(http.StatusOK, fixture)
+		lookup := func(want codes.Code) {
+			t.Helper()
 
-	ms, api := newServers(t, http.StatusOK, fixtureBody(t))
-	lookup := func(want codes.Code) {
-		t.Helper()
-
-		_, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
-			ItemType:    "movie",
-			ProviderIds: mustStruct(t, map[string]any{"imdb": "tt0073195"}),
-		})
-		if got := status.Code(err); got != want {
-			t.Fatalf("GetMetadata() status = %v (%v), want %v", got, err, want)
+			_, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+				ItemType:    "movie",
+				ProviderIds: mustStruct(t, map[string]any{"imdb": "tt0073195"}),
+			})
+			synctest.Wait()
+			if got := status.Code(err); got != want {
+				t.Fatalf("GetMetadata() status = %v (%v), want %v", got, err, want)
+			}
 		}
-	}
 
-	if err := ms.configure(context.Background(), []*pluginv1.ConfigEntry{
-		{Key: "account", Value: mustStruct(t, map[string]any{"api_key": "secret"})},
-	}); err != nil {
-		t.Fatalf("configure() returned error: %v", err)
-	}
-	lookup(codes.OK)
-	if _, keys := api.requests(); !reflect.DeepEqual(keys, []string{"secret"}) {
-		t.Fatalf("apikey query values = %v, want [secret] after Configure with a key", keys)
-	}
+		if err := ms.configure(context.Background(), []*pluginv1.ConfigEntry{
+			{Key: "account", Value: mustStruct(t, map[string]any{"api_key": "secret"})},
+		}); err != nil {
+			t.Fatalf("configure() returned error: %v", err)
+		}
+		lookup(codes.OK)
+		if _, keys := api.requests(); !reflect.DeepEqual(keys, []string{"secret"}) {
+			t.Fatalf("apikey query values = %v, want [secret] after Configure with a key", keys)
+		}
 
-	if err := ms.configure(context.Background(), nil); err != nil {
-		t.Fatalf("configure() returned error: %v", err)
-	}
-	lookup(codes.FailedPrecondition)
-	if _, keys := api.requests(); len(keys) != 1 {
-		t.Fatalf("made %d request(s) in total %v, want 1: an empty Configure must park the provider", len(keys), keys)
-	}
+		if err := ms.configure(context.Background(), nil); err != nil {
+			t.Fatalf("configure() returned error: %v", err)
+		}
+		lookup(codes.FailedPrecondition)
+		if _, keys := api.requests(); len(keys) != 1 {
+			t.Fatalf("made %d request(s) in total %v, want 1: an empty Configure must park the provider", len(keys), keys)
+		}
+	})
 }
 
 func TestStringMapFromStruct(t *testing.T) {
@@ -716,9 +735,9 @@ func TestStringMapFromStruct(t *testing.T) {
 	}{
 		{name: "nil struct", value: nil, want: map[string]string{}},
 		{
-			name:  "keys are lowercased and trimmed",
+			name:  "string values are preserved verbatim",
 			value: mustStruct(t, map[string]any{" IMDB ": "tt0073195", "TMDB": "578"}),
-			want:  map[string]string{"imdb": "tt0073195", "tmdb": "578"},
+			want:  map[string]string{" IMDB ": "tt0073195", "TMDB": "578"},
 		},
 		{
 			name:  "empty and non-string values are dropped",
@@ -818,7 +837,7 @@ func TestManifestContract(t *testing.T) {
 	// Letterboxd comes first, so among this plugin's sources it gets the title
 	// page's one slot beyond IMDb and TMDB. (Silo's built-in NFO provider
 	// declares Rotten Tomatoes ahead of every plugin.)
-	if first, _ := ratingSources[0].(map[string]any); first["id"] != metadata.RatingSourceLetterboxd {
+	if first, _ := ratingSources[0].(map[string]any); first["id"] != provider.RatingSourceLetterboxd {
 		t.Fatalf("first rating_sources entry = %v, want letterboxd", first["id"])
 	}
 	var declaredIDs []string
@@ -842,7 +861,7 @@ func TestManifestContract(t *testing.T) {
 	// Compared against the keys the provider can emit, not a copy of them,
 	// so a key added to the code without a declaration fails here.
 	wantIDs := slices.DeleteFunc(provider.RatingSourceKeys(), func(key string) bool {
-		return key == metadata.RatingSourceIMDB || key == metadata.RatingSourceTMDB
+		return key == provider.RatingSourceIMDB || key == provider.RatingSourceTMDB
 	})
 	slices.Sort(declaredIDs)
 	if !reflect.DeepEqual(declaredIDs, wantIDs) {
