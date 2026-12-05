@@ -27,23 +27,20 @@ import (
 // same way: snake_case field names and numeric enum values. A manifest copied
 // from manifest.json, with enum names as strings, would not decode.
 
-// Index is a plugin repository index.
-type Index struct {
-	Plugins []Package `json:"plugins"`
+type index struct {
+	Plugins []packageEntry `json:"plugins"`
 }
 
-// Package is one plugin release in the index.
-type Package struct {
+type packageEntry struct {
 	Manifest     *pluginv1.PluginManifest `json:"manifest"`
 	RepoURL      string                   `json:"repo_url,omitempty"`
 	ChecksumsURL string                   `json:"checksums_url,omitempty"`
-	Binaries     map[string]Binary        `json:"binaries,omitempty"`
+	Binaries     map[string]binary        `json:"binaries,omitempty"`
 	// BundleURL is the release's Sigstore bundle, which attests every binary.
 	BundleURL string `json:"bundle_url,omitempty"`
 }
 
-// Binary is one platform's release asset.
-type Binary struct {
+type binary struct {
 	URL      string `json:"url"`
 	Checksum string `json:"checksum"`
 }
@@ -69,11 +66,12 @@ type Options struct {
 	DistDir string
 }
 
-// Build creates the index for one release. It refuses a release whose tag
-// does not match the manifest, whose binaries do not match checksums.txt, or
-// that has no signature bundle, so an index can never point Silo at a binary
-// it would reject or mark invalid.
-func Build(opts Options) (*Index, error) {
+// Generate validates a release and returns its indented index.json bytes (with
+// a trailing newline). It refuses a release whose tag does not match the
+// manifest, whose binaries do not match checksums.txt, or that has no
+// signature bundle, so an index can never point Silo at a binary it would
+// reject or mark invalid.
+func Generate(opts Options) ([]byte, error) {
 	if !repoPattern.MatchString(opts.Repository) || strings.Contains(opts.Repository, "..") {
 		return nil, fmt.Errorf("repository %q must be in owner/name form", opts.Repository)
 	}
@@ -89,13 +87,13 @@ func Build(opts Options) (*Index, error) {
 		return nil, err
 	}
 	defer func() { _ = checksumsFile.Close() }()
-	checksums, err := ParseChecksums(checksumsFile)
+	checksums, err := parseChecksums(checksumsFile)
 	if err != nil {
 		return nil, err
 	}
 
 	base := "https://github.com/" + opts.Repository + "/releases/download/" + url.PathEscape(opts.Tag) + "/"
-	binaries := map[string]Binary{}
+	binaries := map[string]binary{}
 	for _, platform := range manifest.GetSupportedPlatforms() {
 		key := platform.GetOs() + "/" + platform.GetArch()
 		if _, dup := binaries[key]; dup {
@@ -113,7 +111,7 @@ func Build(opts Options) (*Index, error) {
 		if got != want {
 			return nil, fmt.Errorf("%s does not match its checksum in checksums.txt", name)
 		}
-		binaries[key] = Binary{URL: base + name, Checksum: want}
+		binaries[key] = binary{URL: base + name, Checksum: want}
 	}
 	if len(binaries) == 0 {
 		return nil, fmt.Errorf("manifest declares no supported platforms")
@@ -125,26 +123,22 @@ func Build(opts Options) (*Index, error) {
 	// The checksum belongs to each platform binary; the manifest's own field
 	// is a build-time placeholder.
 	manifest.Checksum = ""
-	return &Index{Plugins: []Package{{
+	out := index{Plugins: []packageEntry{{
 		Manifest:     manifest,
 		RepoURL:      "https://github.com/" + opts.Repository,
 		ChecksumsURL: base + "checksums.txt",
 		Binaries:     binaries,
 		BundleURL:    base + bundleName,
-	}}}, nil
-}
-
-// Marshal writes the index as indented JSON with a trailing newline.
-func (i *Index) Marshal() ([]byte, error) {
-	data, err := json.MarshalIndent(i, "", "  ")
+	}}}
+	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	return append(data, '\n'), nil
 }
 
-// ParseChecksums reads "<sha256>  <file>" lines, as sha256sum writes them.
-func ParseChecksums(r io.Reader) (map[string]string, error) {
+// parseChecksums reads "<sha256>  <file>" lines, as sha256sum writes them.
+func parseChecksums(r io.Reader) (map[string]string, error) {
 	checksums := map[string]string{}
 	scanner := bufio.NewScanner(r)
 	for line := 1; scanner.Scan(); line++ {

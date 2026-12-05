@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,11 +71,7 @@ type siloRepositoryIndex struct {
 func TestIndexDecodesTheWaySiloReadsIt(t *testing.T) {
 	manifestJSON := readManifest(t)
 	dist, tag := writeDist(t, manifestJSON)
-	index, err := Build(Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist})
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := index.Marshal()
+	data, err := Generate(Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,6 +122,44 @@ func TestIndexDecodesTheWaySiloReadsIt(t *testing.T) {
 	}
 }
 
+// TestGenerateAcceptsChecksumFormattingVariants verifies sha256sum binary-mode
+// (*filename), uppercase hex digests, and blank lines through Generate.
+func TestGenerateAcceptsChecksumFormattingVariants(t *testing.T) {
+	manifestJSON := readManifest(t)
+	dist, tag := writeDist(t, manifestJSON)
+
+	raw, err := os.ReadFile(filepath.Join(dist, "checksums.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rewritten []string
+	for i, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		fields := strings.Fields(line)
+		if i == 0 {
+			rewritten = append(rewritten, strings.ToUpper(fields[0])+" *"+fields[1], "")
+		} else {
+			rewritten = append(rewritten, fields[0]+"  "+fields[1])
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(strings.Join(rewritten, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := Generate(Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist})
+	if err != nil {
+		t.Fatalf("Generate() rejected valid checksums.txt variant: %v", err)
+	}
+	var decoded siloRepositoryIndex
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for key, bin := range decoded.Plugins[0].Binaries {
+		if !sha256Pattern.MatchString(bin.Checksum) {
+			t.Errorf("%s checksum = %q, want lowercase 64-char hex", key, bin.Checksum)
+		}
+	}
+}
+
 // manifest.json names enum values as strings, which the SDK's loader accepts
 // but encoding/json does not. This is why the index cannot be a copy of it.
 func TestManifestFileItselfIsNotAValidIndexManifest(t *testing.T) {
@@ -137,21 +170,37 @@ func TestManifestFileItselfIsNotAValidIndexManifest(t *testing.T) {
 	}
 }
 
-func TestBuildRefusesMismatches(t *testing.T) {
+func mutateManifestPlatforms(t *testing.T, manifestJSON []byte, platforms []map[string]string) []byte {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal(manifestJSON, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["supported_platforms"] = platforms
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestGenerateRefusesInvalidReleases(t *testing.T) {
 	manifestJSON := readManifest(t)
-	cases := map[string]func(dist string, opts *Options){
-		"tag does not match the manifest": func(_ string, o *Options) { o.Tag = "v9.9.9" },
-		"binary does not match its checksum": func(dist string, _ *Options) {
+	validSum := strings.Repeat("a", 64)
+
+	cases := map[string]func(t *testing.T, dist string, opts *Options){
+		"tag does not match the manifest": func(_ *testing.T, _ string, o *Options) { o.Tag = "v9.9.9" },
+		"binary does not match its checksum": func(t *testing.T, dist string, _ *Options) {
 			if err := os.WriteFile(filepath.Join(dist, "plugin-linux-amd64"), []byte("tampered"), 0o755); err != nil {
-				panic(err)
+				t.Fatal(err)
 			}
 		},
-		"binary missing": func(dist string, _ *Options) {
+		"binary missing": func(t *testing.T, dist string, _ *Options) {
 			if err := os.Remove(filepath.Join(dist, "plugin-linux-arm64")); err != nil {
-				panic(err)
+				t.Fatal(err)
 			}
 		},
-		"platform missing from checksums.txt": func(dist string, _ *Options) {
+		"platform missing from checksums.txt": func(t *testing.T, dist string, _ *Options) {
 			data, _ := os.ReadFile(filepath.Join(dist, "checksums.txt"))
 			var kept []string
 			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
@@ -160,44 +209,56 @@ func TestBuildRefusesMismatches(t *testing.T) {
 				}
 			}
 			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(strings.Join(kept, "\n")), 0o644); err != nil {
-				panic(err)
+				t.Fatal(err)
 			}
 		},
 		// Silo marks a release whose bundle_url does not resolve as invalid.
-		"signature bundle missing": func(dist string, _ *Options) {
+		"signature bundle missing": func(t *testing.T, dist string, _ *Options) {
 			if err := os.Remove(filepath.Join(dist, "plugin.sigstore.json")); err != nil {
-				panic(err)
+				t.Fatal(err)
 			}
 		},
-		"repository not owner/name": func(_ string, o *Options) { o.Repository = "bulderi/../other" },
+		"repository not owner/name": func(_ *testing.T, _ string, o *Options) { o.Repository = "bulderi/../other" },
+		"checksum line not hex": func(t *testing.T, dist string, _ *Options) {
+			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte("nothex  plugin-linux-amd64\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"checksum line contains path separator": func(t *testing.T, dist string, _ *Options) {
+			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(validSum+"  dir/plugin-linux-amd64\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"checksum line lists file twice": func(t *testing.T, dist string, _ *Options) {
+			dup := validSum + "  plugin-linux-amd64\n" + validSum + "  plugin-linux-amd64\n"
+			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(dup), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"checksum line missing filename": func(t *testing.T, dist string, _ *Options) {
+			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(validSum+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"manifest declares platform twice": func(t *testing.T, _ string, o *Options) {
+			o.ManifestJSON = mutateManifestPlatforms(t, manifestJSON, []map[string]string{
+				{"os": "linux", "arch": "amd64"},
+				{"os": "linux", "arch": "amd64"},
+			})
+		},
+		"manifest declares no platforms": func(t *testing.T, _ string, o *Options) {
+			o.ManifestJSON = mutateManifestPlatforms(t, manifestJSON, nil)
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			dist, tag := writeDist(t, manifestJSON)
 			opts := Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist}
-			mutate(dist, &opts)
-			if _, err := Build(opts); err == nil {
-				t.Fatal("Build accepted a release it should refuse")
+			mutate(t, dist, &opts)
+			if _, err := Generate(opts); err == nil {
+				t.Fatal("Generate accepted a release it should refuse")
 			}
 		})
-	}
-}
-
-func TestParseChecksums(t *testing.T) {
-	sum := strings.Repeat("a", 64)
-	got, err := ParseChecksums(strings.NewReader(fmt.Sprintf("%s  plugin-a\n\n%s *plugin-b\n", sum, strings.ToUpper(sum))))
-	if err != nil || got["plugin-a"] != sum || got["plugin-b"] != sum {
-		t.Fatalf("got %v, %v", got, err)
-	}
-	for _, bad := range []string{
-		"nothex  plugin-a",
-		sum + "  dir/plugin-a",
-		sum + "  plugin-a\n" + sum + "  plugin-a",
-		sum,
-	} {
-		if _, err := ParseChecksums(strings.NewReader(bad)); err == nil {
-			t.Errorf("accepted %q", bad)
-		}
 	}
 }
 
@@ -231,9 +292,10 @@ func TestCommittedIndex(t *testing.T) {
 	if entry.Manifest.GetVersion() == current.GetVersion() && entry.Manifest.GetPluginId() != current.GetPluginId() {
 		t.Fatalf("index plugin_id = %q, manifest.json has %q", entry.Manifest.GetPluginId(), current.GetPluginId())
 	}
-	base := "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v" + entry.Manifest.GetVersion() + "/"
-	if entry.RepoURL != "https://github.com/bulderi/silo-plugin-metadata-mdblist" || entry.ChecksumsURL != base+"checksums.txt" {
-		t.Fatalf("repo_url %q, checksums_url %q", entry.RepoURL, entry.ChecksumsURL)
+	repoURL := current.GetPresentation().GetSourceUrl()
+	base := repoURL + "/releases/download/v" + entry.Manifest.GetVersion() + "/"
+	if entry.RepoURL != repoURL || entry.ChecksumsURL != base+"checksums.txt" {
+		t.Fatalf("repo_url %q, checksums_url %q (want %q)", entry.RepoURL, entry.ChecksumsURL, repoURL)
 	}
 	for _, p := range entry.Manifest.GetSupportedPlatforms() {
 		bin, ok := entry.Binaries[p.GetOs()+"/"+p.GetArch()]

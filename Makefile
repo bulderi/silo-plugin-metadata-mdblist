@@ -1,10 +1,10 @@
 .PHONY: build build-all test lint clean logos
 
 BINARY=plugin
-PLATFORMS=linux/amd64 linux/arm64 darwin/arm64 freebsd/amd64 freebsd/arm64
+PLATFORMS ?= $(shell jq -r '.supported_platforms[] | "\(.os)/\(.arch)"' manifest.json)
 # This unofficial build takes its version from manifest.json, not from
 # upstream's tags, so Silo shows which build is installed.
-VERSION ?= $(shell sed -n 's/^  "version": "\(.*\)",$$/\1/p' manifest.json)
+VERSION ?= $(shell jq -r '.version' manifest.json)
 LDFLAGS=-s -w -X main.version=$(VERSION)
 
 build:

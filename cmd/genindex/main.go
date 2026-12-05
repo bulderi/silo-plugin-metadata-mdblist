@@ -24,16 +24,12 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	index, err := catalogindex.Build(catalogindex.Options{
+	data, err := catalogindex.Generate(catalogindex.Options{
 		ManifestJSON: manifestJSON,
 		Repository:   *repo,
 		Tag:          *tag,
 		DistDir:      *dist,
 	})
-	if err != nil {
-		fail(err)
-	}
-	data, err := index.Marshal()
 	if err != nil {
 		fail(err)
 	}

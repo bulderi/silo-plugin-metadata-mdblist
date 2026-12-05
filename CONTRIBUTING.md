@@ -7,16 +7,16 @@ plugin-specific workflow.
 
 ## Before you start
 
-This repository is a fork of
-[`Silo-Server/silo-plugin-metadata-mdblist`](https://github.com/Silo-Server/silo-plugin-metadata-mdblist).
-It owns only the changes that make this build differ: the rating sources it
-reports and declares, its version suffix and links, the web CSS in
-`extras/`, and its install index (`index.json`, written by `cmd/genindex` from
-`internal/catalogindex`). Fixes that apply to the official plugin belong upstream. Plugin
-contracts belong in
+This repository is an independent fork of
+[`Silo-Server/silo-plugin-metadata-mdblist`](https://github.com/Silo-Server/silo-plugin-metadata-mdblist)
+and is maintained directly here — including the MDBList lookup client, rating
+sources, web CSS and ligature font in `extras/`, and its install index
+(`index.json`, written by `cmd/genindex` from `internal/catalogindex`). Plugin
+contracts still belong in
 [`silo-plugin-sdk`](https://github.com/Silo-Server/silo-plugin-sdk), and host
 metadata merging and rating display belong in
-[`silo-server`](https://github.com/Silo-Server/silo-server).
+[`silo-server`](https://github.com/Silo-Server/silo-server). Read
+[GLOSSARY.md](GLOSSARY.md) for this repository's domain terms.
 
 Open an [issue](https://github.com/bulderi/silo-plugin-metadata-mdblist/issues)
 before changing which rating sources the plugin reports or declares, their
@@ -52,18 +52,15 @@ source needs a mapping in `provider/provider.go`, a declaration in
 value scale if MDBList sends it
 without a score.
 
-## Keep up with the official plugin
+## Cutting a release
 
-The fork is the official plugin plus its own commits: the plugin changes, the
-logo CSS, the install index and its release tooling, and the index commits the
-release workflow adds. Rebase them onto each new official release, and rerun the
-validation above. Before tagging a release, raise `manifest.json`'s version by
-semantic versioning (a fix raises the patch number, a feature the minor
-number, and a change an administrator has to act on the major number), and add
-the release to `CHANGELOG.md`, naming the official version it is based on: its
-section becomes the release notes, and the release workflow refuses a tag
-without one. Never edit `index.json` by hand: the release workflow writes it
-from the published binaries, and `TestCommittedIndex` checks it.
+Rerun the validation above. Before tagging a release, raise `manifest.json`'s
+version by semantic versioning (a fix raises the patch number, a feature the
+minor number, and a change an administrator has to act on the major number),
+and add the release to `CHANGELOG.md`: its section becomes the release notes,
+and the release workflow refuses a tag without one. Never edit `index.json` by
+hand: the release workflow writes it from the published binaries, and
+`TestCommittedIndex` checks it.
 
 ## Open the pull request
 
