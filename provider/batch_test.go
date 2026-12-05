@@ -480,7 +480,7 @@ func TestBatchSizeRefusalLowersTheLimit(t *testing.T) {
 func TestLoweredBatchLimitLapses(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		var rejectLarge bool = true
+		rejectLarge := true
 		var mu sync.Mutex
 		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
 			mu.Lock()
@@ -659,7 +659,7 @@ func TestOneBadIDDoesNotTurnBatchingOff(t *testing.T) {
 func TestInBandQuotaErrorOnABatchPausesWithoutSplitting(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		var failQuota bool = true
+		failQuota := true
 		var mu sync.Mutex
 		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
 			mu.Lock()
