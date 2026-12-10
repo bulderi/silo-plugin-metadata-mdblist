@@ -19,6 +19,8 @@
   const CAPABILITIES_TTL_MS = 60 * 1000;
   const FORWARD_HEADER_RE =
     /^(?:authorization|x-profile-(?:id|token)|x-device-id|x-silo-[a-z0-9-]+)$/i;
+  // IMDb and TMDB have no zero rating; a 0 means "unrated" in Silo's ratingsources.Build.
+  const ZERO_IS_UNRATED = Object.assign(Object.create(null), { imdb: true, tmdb: true });
 
   function formatScore(score, format) {
     if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 100) {
@@ -100,6 +102,7 @@
       if (!sourceId || existing[sourceId]) continue;
       const raw = bySource[sourceId];
       if (!raw) continue;
+      if (raw.score === 0 && ZERO_IS_UNRATED[sourceId]) continue;
       const format = SOURCE_FORMATS[sourceId];
       if (!format) continue;
       const display = formatScore(raw.score, format);

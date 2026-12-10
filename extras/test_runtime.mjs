@@ -759,6 +759,45 @@ test("formats scale 5/4/10/100/percent scores, drops invalid/out-of-range scores
   ]);
 });
 
+test("skips unrated 0 scores for built-in IMDb and TMDB while formatting 0 for other sources", async () => {
+  const fetchImpl = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.endsWith("/api/v2/capabilities/ratings")) {
+      return jsonResponse({
+        state: "available",
+        sources: [
+          { source: "imdb", name: "IMDb" },
+          { source: "tmdb", name: "TMDB" },
+          { source: "letterboxd", name: "Letterboxd" },
+          { source: "rt_critic", name: "RT" },
+          { source: "metacritic", name: "Metacritic" },
+        ],
+      });
+    }
+    return jsonResponse({
+      id: "zero-builtin-1",
+      ratings: [{ source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" }],
+      rating_sources: [
+        { source: "imdb", score: 0 },
+        { source: "tmdb", score: 0 },
+        { source: "letterboxd", score: 80 },
+        { source: "rt_critic", score: 0 },
+        { source: "metacritic", score: 0 },
+      ],
+    });
+  };
+
+  const { window, runScript } = createDom({ fetchImpl });
+  runScript();
+
+  const res = await window.fetch("/api/v2/catalog/items/zero-builtin-1");
+  assert.deepEqual((await res.json()).ratings, [
+    { source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" },
+    { source: "rt_critic", name: "RT", score: 0, display: "0%" },
+    { source: "metacritic", name: "Metacritic", score: 0, display: "0" },
+  ]);
+});
+
 test("respects enabled capabilities for admins and leaves disabled rating_sources hidden", async () => {
   let capabilitiesSources = [
     { source: "letterboxd", name: "Letterboxd" },
