@@ -5,9 +5,34 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"strconv"
-	"strings"
 )
+
+// controlEnvelope carries the fields that classify a response: whether MDBList
+// reported an error, explicitly answered unknown, or returned the wrong media
+// type. Decoding it strictly before mediaResponse ensures an earlier mistyped
+// data field can never mask a mistyped control field, and lets non-array batch
+// error responses be inspected without decoding title fields.
+type controlEnvelope struct {
+	// Type is "movie" or "show". It is checked against the route the lookup
+	// used so a mis-typed external ID cannot attach a show's ratings and
+	// certification to a movie.
+	Type string `json:"type"`
+
+	// Error and Response appear instead of a body when MDBList rejects the
+	// request — most often an exhausted daily quota. Both are absent on
+	// success, so a non-empty Error or an explicit false Response means
+	// "no data", never "this title has no ratings".
+	Error    string `json:"error"`
+	Response *bool  `json:"response"`
+}
+
+func decodeControl(data []byte) (controlEnvelope, error) {
+	var control controlEnvelope
+	if err := json.Unmarshal(data, &control); err != nil {
+		return controlEnvelope{}, err
+	}
+	return control, nil
+}
 
 // mediaResponse is the body of GET /{media_provider}/{media_type}/{media_id}
 // and one element of the batch endpoint's array. It mirrors
@@ -15,10 +40,7 @@ import (
 // needs: title, overview, artwork, trailer, streams and watch providers belong
 // to the primary provider and are ignored on decode.
 type mediaResponse struct {
-	// Type is "movie" or "show". It is checked against the route the lookup
-	// used so a mis-typed external ID cannot attach a show's ratings and
-	// certification to a movie.
-	Type string `json:"type"`
+	controlEnvelope
 
 	// IDs correlates a batch answer with the ID it was requested by. It is
 	// read for nothing else: the plugin never returns identity to the host.
@@ -43,27 +65,25 @@ type mediaResponse struct {
 	Language string    `json:"language"`
 	Status   string    `json:"status"`
 	Genres   labelList `json:"genres"`
-
-	// Error and Response appear instead of a body when MDBList rejects the
-	// request — most often an exhausted daily quota. Both are absent on
-	// success, so a non-empty Error or an explicit false Response means
-	// "no data", never "this title has no ratings".
-	Error    string `json:"error"`
-	Response *bool  `json:"response"`
 }
 
-// decodeMedia decodes one title. A data field of an unexpected type is left at
-// its zero value instead of discarding the title: encoding/json still fills
-// every other field and reports only the first mismatch. A body that is not an
-// object at all, or that mistypes a control field ("error", "response", or
-// "type"), is still an error so a failure or mismatched record is never treated
-// as an empty title.
+// decodeMedia decodes one title. Control fields ("error", "response", "type")
+// and object syntax are decoded strictly first so a failure or mismatched
+// record is never masked by a mistyped data field earlier in the JSON. Data
+// fields of an unexpected type are left at their zero value instead of
+// discarding the title.
 func decodeMedia(data []byte, label string) (*mediaResponse, error) {
+	control, err := decodeControl(data)
+	if err != nil {
+		return nil, err
+	}
+
 	var decoded mediaResponse
-	err := json.Unmarshal(data, &decoded)
+	err = json.Unmarshal(data, &decoded)
 	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &typeErr) && typeErr.Field != "" && !isControlField(typeErr.Field) {
+	if errors.As(err, &typeErr) && typeErr.Field != "" {
 		log.Printf("mdblist: %s: ignoring a mistyped field: %v", label, err)
+		decoded.controlEnvelope = control
 		return &decoded, nil
 	}
 	if err != nil {
@@ -72,23 +92,16 @@ func decodeMedia(data []byte, label string) (*mediaResponse, error) {
 	return &decoded, nil
 }
 
-func isControlField(field string) bool {
-	switch field {
-	case "error", "response", "type":
-		return true
-	default:
-		return false
-	}
-}
-
 // mediaIDs is the response's "ids" object. MDBList types imdb as a string and
-// tmdb as a number (null when unknown), so tmdb is decoded leniently.
+// tmdb as a number (null when unknown), so tmdb is decoded leniently through
+// the same canonicalization lookupID uses.
 type mediaIDs struct {
 	IMDB string     `json:"imdb"`
 	TMDB flexibleID `json:"tmdb"`
 }
 
-// flexibleID accepts a JSON number or string and keeps its decimal text.
+// flexibleID accepts a JSON number or string and keeps its canonical TMDB
+// decimal text via normalizeTMDbID.
 type flexibleID string
 
 func (id *flexibleID) UnmarshalJSON(data []byte) error {
@@ -99,7 +112,7 @@ func (id *flexibleID) UnmarshalJSON(data []byte) error {
 	}
 	var text string
 	if err := json.Unmarshal(data, &text); err == nil {
-		*id = flexibleID(strings.TrimSpace(text))
+		*id = flexibleID(normalizeTMDbID(text))
 		return nil
 	}
 	var number json.Number
@@ -109,11 +122,7 @@ func (id *flexibleID) UnmarshalJSON(data []byte) error {
 		*id = ""
 		return nil
 	}
-	if value, err := strconv.ParseInt(number.String(), 10, 64); err == nil {
-		*id = flexibleID(strconv.FormatInt(value, 10))
-		return nil
-	}
-	*id = ""
+	*id = flexibleID(normalizeTMDbID(number.String()))
 	return nil
 }
 

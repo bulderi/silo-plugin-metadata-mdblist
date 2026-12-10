@@ -9,6 +9,17 @@ import (
 	"time"
 )
 
+// route identifies one MDBList Lookup route: External IDs are only batchable
+// with IDs of the same External ID provider and media type.
+type route struct {
+	idProvider string
+	mediaType  string
+}
+
+func (r route) label() string {
+	return r.idProvider + "/" + r.mediaType
+}
+
 // GetMetadata enriches an item another provider already identified.
 //
 // It returns (nil, nil) when the request carries no imdb or tmdb ID, when the
@@ -29,7 +40,7 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 		return nil, nil
 	}
 
-	response, err := c.fetchMedia(ctx, idProvider, mediaType, externalID)
+	response, err := c.fetchMedia(ctx, route{idProvider: idProvider, mediaType: mediaType}, externalID)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +106,35 @@ func normalizeTMDbID(value string) string {
 		return ""
 	}
 	return strconv.FormatUint(id, 10)
+}
+
+// encodeBatchIDs formats canonical External IDs for MDBList's batch request
+// body: TMDB IDs as JSON numbers, everything else as strings.
+func encodeBatchIDs(r route, ids []string) []any {
+	encoded := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if r.idProvider == "tmdb" {
+			if number, err := strconv.ParseUint(id, 10, 64); err == nil {
+				encoded = append(encoded, number)
+				continue
+			}
+		}
+		encoded = append(encoded, id)
+	}
+	return encoded
+}
+
+// answeredID extracts a batch element's canonical External ID for r so it can
+// be matched against the requested IDs produced by lookupID.
+func answeredID(r route, response *mediaResponse) string {
+	switch r.idProvider {
+	case "imdb":
+		return normalizeIMDbID(response.IDs.IMDB)
+	case "tmdb":
+		return normalizeTMDbID(string(response.IDs.TMDB))
+	default:
+		return ""
+	}
 }
 
 // mdblistMediaType maps Silo's item type onto MDBList's path segment. Seasons

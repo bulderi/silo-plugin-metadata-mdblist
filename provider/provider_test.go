@@ -758,6 +758,9 @@ func TestGetMetadataReportsWhyMDBListCannotAnswer(t *testing.T) {
 		{name: "mistyped error control field", apiKey: "k", status: http.StatusOK, body: `{"error":{"message":"limit"}}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 		{name: "mistyped response control field", apiKey: "k", status: http.StatusOK, body: `{"response":"False"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 		{name: "mistyped type control field", apiKey: "k", status: http.StatusOK, body: `{"type":123,"ratings":[{"source":"imdb","value":8.1}]}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped data field before mistyped error control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","error":{"message":"limit"}}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped data field before mistyped response control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","response":"False"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped data field before mistyped type control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","type":123,"ratings":[{"source":"imdb","value":8.1}]}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
 	}
 
 	for _, tt := range tests {

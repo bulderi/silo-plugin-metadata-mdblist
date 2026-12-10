@@ -867,3 +867,209 @@ func TestBatch429PausesTheClient(t *testing.T) {
 		}
 	})
 }
+
+// TestBatchMatchesCanonicalStringTMDBID ensures string TMDB IDs in batch
+// answers (including leading zeros and whitespace) canonicalize through the
+// same External ID rule as requests rather than triggering single fallbacks.
+func TestBatchMatchesCanonicalStringTMDBID(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusOK, `[`+
+			`{"type":"movie","ids":{"imdb":"tt0073195","tmdb":" 0578 "},"ratings":[{"source":"imdb","value":8.1}]},`+
+			`{"type":"movie","ids":{"imdb":"tt0903747","tmdb":"001396"},"ratings":[{"source":"imdb","value":9.5}]`+
+			`}]`)
+		client := transport.client("test-key")
+
+		answers := lookupAll(t, client, "tmdb", "0578", "1396")
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want 1 batch with no fallback GETs", got)
+		}
+		if got := resultIMDB(answers["0578"]); got != 8.1 {
+			t.Fatalf("0578 rating = %v, want 8.1", got)
+		}
+		if got := resultIMDB(answers["1396"]); got != 9.5 {
+			t.Fatalf("1396 rating = %v, want 9.5", got)
+		}
+	})
+}
+
+// TestInBandQuotaErrorOnBatchWithMistypedSiblingField verifies that a mistyped
+// non-control field inside a non-array 200 error response does not hide an
+// in-band quota error.
+func TestInBandQuotaErrorOnBatchWithMistypedSiblingField(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusOK, `{"year":"1975","error":"Daily API limit exceeded!"}`)
+		client := transport.client("test-key")
+
+		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002") {
+			if !errors.Is(err, ErrQuotaExhausted) {
+				t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
+			}
+		}
+		if _, err := client.GetMetadata(context.Background(), Request{
+			ExternalIDs: map[string]string{"imdb": "tt0000003"},
+			ContentType: "movie",
+		}); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("follow-up error = %v, want ErrQuotaExhausted while paused", err)
+		}
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want 1", got)
+		}
+	})
+}
+
+// TestBatchHalvingAbortsRightHalfOnKeyRejected ensures halving stops
+// immediately when the left half hits a client-wide failure such as HTTP 401.
+func TestBatchHalvingAbortsRightHalfOnKeyRejected(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if len(req.ids) > 2 {
+				return mockResponse{status: http.StatusBadRequest, body: `{"error":"too many ids"}`}
+			}
+			return mockResponse{status: http.StatusUnauthorized, body: `{"error":"Invalid API key"}`}
+		})
+		client := transport.client("test-key")
+
+		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004") {
+			if !errors.Is(err, ErrKeyRejected) {
+				t.Fatalf("%s error = %v, want ErrKeyRejected", id, err)
+			}
+		}
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests, want 2 (1 rejected batch + 1 unauthorized left half)", got)
+		}
+	})
+}
+
+// TestBatchChunkingAbortsRemainingChunksOnKeyRejected verifies that when a
+// queued batch is chunked after a learned limit drop, a client-wide failure in
+// an earlier chunk aborts later chunks without sending doomed requests.
+func TestBatchChunkingAbortsRemainingChunksOnKeyRejected(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		unblockFirst := make(chan struct{})
+		firstBatchStarted := make(chan struct{})
+		var mu sync.Mutex
+		rejectKey := false
+
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			mu.Lock()
+			unauthorized := rejectKey
+			mu.Unlock()
+			if unauthorized {
+				return mockResponse{status: http.StatusUnauthorized, body: `{"error":"Invalid API key"}`}
+			}
+			if len(req.ids) > 2 {
+				select {
+				case <-firstBatchStarted:
+				default:
+					close(firstBatchStarted)
+				}
+				<-unblockFirst
+				return mockResponse{status: http.StatusBadRequest, body: `{"error":"too many ids"}`}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client := transport.client("test-key")
+
+		// Queue burst 1 of 4; it flushes after defaultBatchWindow and blocks on
+		// the server while still having limit == maxBatchSize.
+		burst1Done := make(chan map[string]*Result, 1)
+		go func() {
+			burst1Done <- lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+		}()
+		<-firstBatchStarted
+
+		// Queue burst 2 of 4 while limit is still 100 so all 4 share one queue.
+		burst2Done := make(chan map[string]error, 1)
+		go func() {
+			burst2Done <- lookupAllErrors(t, client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
+		}()
+		synctest.Wait()
+
+		// Release burst 1 so its halves succeed and lower the route's limit to 2
+		// before burst 2's window ends.
+		close(unblockFirst)
+		<-burst1Done
+
+		mu.Lock()
+		rejectKey = true
+		mu.Unlock()
+		beforeBurst2 := len(transport.seen())
+
+		errs := <-burst2Done
+		for id, err := range errs {
+			if !errors.Is(err, ErrKeyRejected) {
+				t.Fatalf("%s error = %v, want ErrKeyRejected", id, err)
+			}
+		}
+		// Burst 2 is chunked into 2+2, and chunk 1 fails with 401; chunk 2 must
+		// abort without sending a second doomed request.
+		if got := len(transport.seen()) - beforeBurst2; got != 1 {
+			t.Fatalf("burst 2 made %d requests, want 1 (second chunk must abort on ErrKeyRejected)", got)
+		}
+	})
+}
+
+// TestFailedFallbackInHalfDoesNotLowerBatchLimit ensures a batch half whose
+// unmatched-answer single fallback fails is not treated as accepted and does
+// not falsely lower the route's Batch Limit.
+func TestFailedFallbackInHalfDoesNotLowerBatchLimit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const bad = "tt0000002"
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method == http.MethodGet {
+				if strings.HasSuffix(req.path, "/"+bad) {
+					return mockResponse{status: http.StatusBadRequest}
+				}
+				id := req.path[strings.LastIndex(req.path, "/")+1:]
+				return mockResponse{body: movieBody(id, 1, 1.1)}
+			}
+			// Simulate batch of 4 failing while a half of 2 containing bad
+			// returns an unmatched answer so bad falls back to a failing GET.
+			hasBad := false
+			for _, id := range req.ids {
+				if id == bad {
+					hasBad = true
+				}
+			}
+			if hasBad && len(req.ids) > 2 {
+				return mockResponse{status: http.StatusBadRequest}
+			}
+			if hasBad {
+				var elements []string
+				for _, id := range req.ids {
+					if id == bad {
+						elements = append(elements, movieBody("tt9999999", 9999, 9.9))
+						continue
+					}
+					elements = append(elements, movieBody(id.(string), 1, 1.1))
+				}
+				return mockResponse{body: "[" + strings.Join(elements, ",") + "]"}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client := transport.client("test-key")
+
+		outcomes := lookupAllOutcomes(client, "imdb", "tt0000001", bad, "tt0000003", "tt0000004")
+		if outcomes[bad].result != nil || !errors.Is(outcomes[bad].err, ErrUnusableAnswer) {
+			t.Fatalf("%s = (%+v, %v), want ErrUnusableAnswer", bad, outcomes[bad].result, outcomes[bad].err)
+		}
+		for _, id := range []string{"tt0000001", "tt0000003", "tt0000004"} {
+			if outcomes[id].err != nil || outcomes[id].result == nil {
+				t.Fatalf("%s = (%+v, %v), want valid answer", id, outcomes[id].result, outcomes[id].err)
+			}
+		}
+
+		// Subsequent burst of 4 good IDs must still go out as one batch of 4.
+		beforeNext := len(transport.seen())
+		lookupAll(t, client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
+		next := transport.seen()[beforeNext:]
+		if len(next) != 1 || len(next[0].ids) != 4 {
+			t.Fatalf("next burst requests = %+v, want one batch of 4", next)
+		}
+	})
+}

@@ -85,14 +85,8 @@ type Client struct {
 	mu     sync.RWMutex
 	apiKey string
 
-	// cooldownUntil parks the client after MDBList says the quota is spent,
-	// so the rest of a library scan costs no requests until it resets.
-	quotaMu       sync.Mutex
-	cooldownUntil time.Time
-
-	batchMu     sync.Mutex
-	queues      map[batchKey]*batchQueue
-	batchLimits map[batchKey]learnedLimit
+	quota   quotaState
+	batcher *batchScheduler
 }
 
 // NewClient builds a client with no API key; Configure supplies one later.
@@ -105,11 +99,10 @@ func NewClient(opts ...Option) *Client {
 		// MDBList allows 1000 reads per fixed five-minute window on every
 		// tier, on top of the daily quota: 3.33 a second. Three a second with
 		// a burst of three stays under it however the window boundaries fall.
-		limiter:     rate.NewLimiter(3, 3),
-		userAgent:   defaultUserAgent,
-		queues:      make(map[batchKey]*batchQueue),
-		batchLimits: make(map[batchKey]learnedLimit),
+		limiter:   rate.NewLimiter(3, 3),
+		userAgent: defaultUserAgent,
 	}
+	c.batcher = newBatchScheduler(c.fetchSingle, c.fetchBatch)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
@@ -131,13 +124,8 @@ func (c *Client) SetAPIKey(apiKey string) {
 	c.mu.Unlock()
 
 	if changed {
-		c.quotaMu.Lock()
-		c.cooldownUntil = time.Time{}
-		c.quotaMu.Unlock()
-
-		c.batchMu.Lock()
-		clear(c.batchLimits)
-		c.batchMu.Unlock()
+		c.quota.reset()
+		c.batcher.resetLimits()
 	}
 }
 
@@ -147,14 +135,11 @@ func (c *Client) currentAPIKey() string {
 	return c.apiKey
 }
 
-// fetchMedia looks up one title.
-//
-// idProvider is "imdb" or "tmdb" and mediaType is "movie" or "show", matching
-// MDBList's /{media_provider}/{media_type}/{media_id} route. A nil response
-// with a nil error means "no data", which is a normal outcome; an error says
-// why MDBList could not answer (see errors.go).
-func (c *Client) fetchMedia(ctx context.Context, idProvider, mediaType, externalID string) (*mediaResponse, error) {
-	if idProvider == "" || mediaType == "" || externalID == "" {
+// fetchMedia looks up one title on r. A nil response with a nil error means
+// "no data", which is a normal outcome; an error says why MDBList could not
+// answer (see errors.go).
+func (c *Client) fetchMedia(ctx context.Context, r route, externalID string) (*mediaResponse, error) {
+	if r.idProvider == "" || r.mediaType == "" || externalID == "" {
 		return nil, nil
 	}
 
@@ -165,12 +150,12 @@ func (c *Client) fetchMedia(ctx context.Context, idProvider, mediaType, external
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if c.coolingDown() {
+	if c.quota.active() {
 		// The quota is spent; the pause was logged when it began.
 		return nil, ErrQuotaExhausted
 	}
 
-	answer := c.enqueue(batchKey{idProvider: idProvider, mediaType: mediaType}, externalID)
+	answer := c.batcher.enqueue(r, externalID)
 	select {
 	case result := <-answer:
 		return result.response, result.err
@@ -179,35 +164,33 @@ func (c *Client) fetchMedia(ctx context.Context, idProvider, mediaType, external
 	}
 }
 
-// fetchSingle is the one-title request, used when a lookup has no batch
-// partners or batching is not available for its route. accepted reports
-// whether MDBList took the request: it answered, or said it does not know the
-// title, rather than refusing the request or failing. err says why a lookup
-// that was not accepted got no answer.
-func (c *Client) fetchSingle(ctx context.Context, key batchKey, externalID string) (*mediaResponse, bool, error) {
+// fetchSingle sends one single-title GET. A nil error means MDBList took the
+// request (returned a title or reported it unknown); any failure wraps one of
+// the sentinels in errors.go.
+func (c *Client) fetchSingle(ctx context.Context, r route, externalID string) (*mediaResponse, error) {
 	path := fmt.Sprintf("/%s/%s/%s",
-		url.PathEscape(key.idProvider),
-		url.PathEscape(key.mediaType),
+		url.PathEscape(r.idProvider),
+		url.PathEscape(r.mediaType),
 		url.PathEscape(externalID),
 	)
-	label := key.idProvider + "/" + key.mediaType + "/" + externalID
+	label := r.label() + "/" + externalID
 
 	status, body, err := c.send(ctx, http.MethodGet, path, nil, maxResponseBody, label)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
 	switch {
 	case status == http.StatusNotFound:
-		return nil, true, nil
+		return nil, nil
 	case status == http.StatusUnauthorized, status == http.StatusForbidden:
-		return nil, false, rejected(status)
+		return nil, rejected(status)
 	case status >= 500:
 		log.Printf("mdblist: HTTP %d for %s", status, label)
-		return nil, false, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
+		return nil, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
 	case status >= 400:
 		log.Printf("mdblist: HTTP %d for %s", status, label)
-		return nil, false, fmt.Errorf("%w: HTTP %d", ErrUnusableAnswer, status)
+		return nil, fmt.Errorf("%w: HTTP %d", ErrUnusableAnswer, status)
 	}
 
 	decoded, err := decodeMedia(body, label)
@@ -215,17 +198,129 @@ func (c *Client) fetchSingle(ctx context.Context, key batchKey, externalID strin
 		// A shape we do not recognise is a plugin problem to fix, not a
 		// refresh to fail.
 		log.Printf("mdblist: decode %s: %v", label, err)
-		return nil, false, fmt.Errorf("%w: %v", ErrUnusableAnswer, err)
+		return nil, fmt.Errorf("%w: %v", ErrUnusableAnswer, err)
 	}
 	if decoded.Error != "" {
 		// MDBList reports a rejected key and its limits with status codes,
 		// so an error answering one title is about that title.
-		return nil, false, c.noteInBandError(decoded.Error, ErrUnusableAnswer)
+		return nil, c.noteInBandError(decoded.Error, ErrUnusableAnswer)
 	}
 	if decoded.Response != nil && !*decoded.Response {
-		return nil, true, nil
+		return nil, nil
 	}
-	return decoded, true, nil
+	return decoded, nil
+}
+
+// fetchBatch sends one batch POST request and correlates each answered element
+// to its requested canonical External ID. It never issues follow-up requests;
+// multi-request fallback, chunking, and halving live in batch.go.
+func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchReply, error) {
+	path := fmt.Sprintf("/%s/%s/",
+		url.PathEscape(r.idProvider),
+		url.PathEscape(r.mediaType),
+	)
+	label := fmt.Sprintf("batch of %d %s", len(ids), r.label())
+
+	payload, err := json.Marshal(struct {
+		IDs []any `json:"ids"`
+	}{IDs: encodeBatchIDs(r, ids)})
+	if err != nil {
+		log.Printf("mdblist: encode %s: %v", label, err)
+		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: encode batch: %v", ErrUnavailable, err)
+	}
+
+	status, body, err := c.send(ctx, http.MethodPost, path, payload, maxBatchBody, label)
+	if err != nil {
+		return batchReply{outcome: batchFailed}, err
+	}
+
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed,
+		http.StatusRequestEntityTooLarge, http.StatusRequestURITooLong, http.StatusUnprocessableEntity:
+		// The request itself was refused: too many IDs, an ID form the
+		// endpoint does not take, or no batch route for this account.
+		log.Printf("mdblist: HTTP %d for %s; retrying in smaller requests", status, label)
+		return batchReply{outcome: batchRejected}, nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return batchReply{outcome: batchFailed}, rejected(status)
+	}
+	if status >= 400 {
+		log.Printf("mdblist: HTTP %d for %s", status, label)
+		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
+	}
+
+	var elements []json.RawMessage
+	if err := json.Unmarshal(body, &elements); err != nil {
+		// Not the documented array. MDBList reports some failures, the daily
+		// quota among them, as a 200 error object; decoding only the control
+		// fields ensures a mistyped sibling field cannot hide the error. Any
+		// other non-array 200 body (such as an HTML error page) is an outage,
+		// not a batch-size refusal, so splitting it would spend requests for
+		// nothing.
+		if control, ctrlErr := decodeControl(body); ctrlErr == nil && control.Error != "" {
+			return batchReply{outcome: batchFailed}, c.noteInBandError(control.Error, ErrUnavailable)
+		}
+		log.Printf("mdblist: unexpected answer to %s: %v", label, err)
+		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+
+	requested := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		requested[id] = true
+	}
+
+	var unattributableErr error
+	answers := make(map[string]lookupResult, len(ids))
+	unmatched := 0
+	for _, element := range elements {
+		if bytes.Equal(bytes.TrimSpace(element), []byte("null")) {
+			// A placeholder carries no ID to misplace; its title is unknown.
+			continue
+		}
+		decoded, err := decodeMedia(element, label)
+		if err != nil {
+			log.Printf("mdblist: decode element in %s: %v", label, err)
+			unmatched++
+			continue
+		}
+		id := answeredID(r, decoded)
+		if decoded.Error != "" {
+			err := c.noteInBandError(decoded.Error, ErrUnusableAnswer)
+			if requested[id] {
+				answers[id] = lookupResult{err: err}
+			} else if unattributableErr == nil || errors.Is(err, ErrQuotaExhausted) {
+				unattributableErr = err
+			}
+			continue
+		}
+		if decoded.Response != nil && !*decoded.Response {
+			if requested[id] {
+				answers[id] = lookupResult{}
+			}
+			continue
+		}
+		if !requested[id] {
+			// An answer that cannot be tied to a requested ID is dropped:
+			// attaching it by position would risk another title's ratings.
+			unmatched++
+			continue
+		}
+		answers[id] = lookupResult{response: decoded}
+	}
+	if unattributableErr != nil {
+		for _, id := range ids {
+			if _, ok := answers[id]; !ok {
+				answers[id] = lookupResult{err: unattributableErr}
+			}
+		}
+		return batchReply{outcome: batchAnswered, answers: answers}, nil
+	}
+	return batchReply{
+		outcome:   batchAnswered,
+		answers:   answers,
+		unmatched: unmatched,
+		label:     label,
+	}, nil
 }
 
 // noteInBandError handles an error MDBList sent in a 200 body and returns the
@@ -234,7 +329,7 @@ func (c *Client) fetchSingle(ctx context.Context, key batchKey, externalID strin
 // caller picks by what the request covered: one title or a whole batch.
 func (c *Client) noteInBandError(message string, other error) error {
 	if strings.Contains(strings.ToLower(message), "limit") {
-		c.pauseForLimit(nil, message)
+		c.quota.pauseForLimit(nil, message)
 		return ErrQuotaExhausted
 	}
 	log.Printf("mdblist: %s", message)
@@ -261,7 +356,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	if c.currentAPIKey() == "" {
 		return 0, nil, ErrNotConfigured
 	}
-	if c.coolingDown() {
+	if c.quota.active() {
 		return 0, nil, ErrQuotaExhausted
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
@@ -273,7 +368,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 		// The key may have been cleared while this request waited its turn.
 		return 0, nil, ErrNotConfigured
 	}
-	if c.coolingDown() {
+	if c.quota.active() {
 		// The pause may have begun while this request waited its turn.
 		return 0, nil, ErrQuotaExhausted
 	}
@@ -310,13 +405,13 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 		return 0, nil, fmt.Errorf("%w: %s", ErrUnavailable, redact(err.Error()))
 	}
 
-	c.observeQuota(resp.Header)
+	c.quota.observe(resp.Header)
 	if resp.StatusCode == http.StatusTooManyRequests {
 		var envelope struct {
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(body, &envelope)
-		c.pauseForLimit(resp.Header, envelope.Error)
+		c.quota.pauseForLimit(resp.Header, envelope.Error)
 		return resp.StatusCode, nil, ErrQuotaExhausted
 	}
 	return resp.StatusCode, body, nil
@@ -359,36 +454,50 @@ func redact(message string) string {
 	}
 }
 
-func (c *Client) coolingDown() bool {
-	c.quotaMu.Lock()
-	defer c.quotaMu.Unlock()
-	return time.Now().Before(c.cooldownUntil)
+// quotaState tracks the Quota Pause window after MDBList reports a spent daily
+// quota or burst limit, so the rest of a library scan costs no requests until
+// reset or key rotation.
+type quotaState struct {
+	mu            sync.Mutex
+	cooldownUntil time.Time
 }
 
-// pauseUntil parks the client until the given time, logging only when the
-// pause begins or grows.
-func (c *Client) pauseUntil(until time.Time, reason string) {
+func (q *quotaState) active() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return time.Now().Before(q.cooldownUntil)
+}
+
+func (q *quotaState) reset() {
+	q.mu.Lock()
+	q.cooldownUntil = time.Time{}
+	q.mu.Unlock()
+}
+
+// pauseUntil parks outbound requests until the given time, logging only when
+// the pause begins or grows.
+func (q *quotaState) pauseUntil(until time.Time, reason string) {
 	now := time.Now()
 	if until.After(now.Add(maxCooldown)) {
 		until = now.Add(maxCooldown)
 	}
 
-	c.quotaMu.Lock()
-	extended := until.After(c.cooldownUntil)
+	q.mu.Lock()
+	extended := until.After(q.cooldownUntil)
 	if extended {
-		c.cooldownUntil = until
+		q.cooldownUntil = until
 	}
-	c.quotaMu.Unlock()
+	q.mu.Unlock()
 
 	if extended {
 		log.Printf("mdblist: %s; pausing requests until %s", reason, until.UTC().Format(time.RFC3339))
 	}
 }
 
-// observeQuota reads the daily-quota headers MDBList sends on every successful
+// observe reads the daily-quota headers MDBList sends on every successful
 // response and pauses once the last request has been spent, so the next one
 // is not a guaranteed 429.
-func (c *Client) observeQuota(header http.Header) {
+func (q *quotaState) observe(header http.Header) {
 	remaining, err := strconv.ParseInt(strings.TrimSpace(header.Get("X-RateLimit-Remaining")), 10, 64)
 	if err != nil || remaining > 0 {
 		return
@@ -397,14 +506,14 @@ func (c *Client) observeQuota(header http.Header) {
 	if err != nil || reset <= 0 {
 		return
 	}
-	c.pauseUntil(time.Unix(reset, 0), "daily request quota used up")
+	q.pauseUntil(time.Unix(reset, 0), "daily request quota used up")
 }
 
 // pauseForLimit pauses after MDBList reports a limit, by 429 or in a 200
 // body. It honours Retry-After when there is one; MDBList sends it for both
 // the daily quota and the five-minute burst limit and names which in the
 // error message. header may be nil.
-func (c *Client) pauseForLimit(header http.Header, message string) {
+func (q *quotaState) pauseForLimit(header http.Header, message string) {
 	reason := "rate limited"
 	if message != "" {
 		reason = "rate limited (" + message + ")"
@@ -412,16 +521,16 @@ func (c *Client) pauseForLimit(header http.Header, message string) {
 
 	now := time.Now()
 	if until, ok := retryAfter(header, now); ok {
-		c.pauseUntil(until, reason)
+		q.pauseUntil(until, reason)
 		return
 	}
 	if strings.Contains(strings.ToLower(message), "daily") {
 		// The daily quota resets at 00:00 UTC.
 		midnight := now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
-		c.pauseUntil(midnight, reason)
+		q.pauseUntil(midnight, reason)
 		return
 	}
-	c.pauseUntil(now.Add(defaultRetryAfter), reason)
+	q.pauseUntil(now.Add(defaultRetryAfter), reason)
 }
 
 // retryAfter reads Retry-After in either of its forms: delay seconds, which
