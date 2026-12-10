@@ -39,6 +39,14 @@ def _extract_css(js_text: str) -> str:
     return "\n".join(json.loads(match.group(1)))
 
 
+def _extract_js_object(js_text: str, const_name: str) -> dict:
+    pattern = rf"const {re.escape(const_name)} = Object\.assign\(Object\.create\(null\), (\{{.*?\}})\);"
+    match = re.search(pattern, js_text, re.S)
+    if not match:
+        raise AssertionError(f"generated JS is missing {const_name} map")
+    return json.loads(match.group(1))
+
+
 class RatingLogoBuilderTest(unittest.TestCase):
     def test_committed_js_matches_manifest_and_logos(self):
         build.check_js()
@@ -75,6 +83,40 @@ class RatingLogoBuilderTest(unittest.TestCase):
                 "metacritic_user": {"percent": False, "max": 10, "tiers": [[6.1, "high"], [4.0, "mid"], [0, "low"]]},
             },
         )
+
+    def test_resolve_source_formats_reads_builtins_and_manifest_sources(self):
+        self.assertTrue(all(isinstance(src, build.ManifestSource) for src in build.BUILTIN_SOURCES))
+        self.assertEqual(build.BUILTIN_MARKS, {"imdb": "IMDb"})
+
+        formats = build.resolve_source_formats()
+        self.assertEqual(
+            formats,
+            {
+                "imdb": {"name": "IMDb", "scale": 10, "percent": False},
+                "tmdb": {"name": "TMDB", "scale": 10, "percent": False},
+                "letterboxd": {"name": "Letterboxd", "scale": 5, "percent": False},
+                "rt_critic": {"name": "RT", "scale": 100, "percent": True},
+                "rt_audience": {"name": "RT Audience", "scale": 100, "percent": True},
+                "metacritic": {"name": "Metacritic", "scale": 100, "percent": False},
+                "metacritic_user": {"name": "MC Users", "scale": 10, "percent": False},
+                "rogerebert": {"name": "Roger Ebert", "scale": 4, "percent": False},
+                "myanimelist": {"name": "MAL", "scale": 10, "percent": False},
+                "mdblist": {"name": "MDBList", "scale": 100, "percent": False},
+            },
+        )
+
+        # Emitted JS embeds the exact same SOURCE_FORMATS table.
+        self.assertEqual(_extract_js_object(build.build_js(), "SOURCE_FORMATS"), formats)
+
+        # Redeclaring a built-in ID in manifest.json fails loudly.
+        base = _load_repo_manifest()
+        with tempfile.TemporaryDirectory() as tmp:
+            redeclared = copy.deepcopy(base)
+            redeclared["capabilities"][0]["metadata"]["rating_sources"].append(
+                {"id": "tmdb", "name": "TMDB", "label": "TMDB", "scale": 10}
+            )
+            with self.assertRaisesRegex(ValueError, "redeclares built-in id"):
+                build.resolve_source_formats(_write_manifest(tmp, redeclared))
 
     def test_manifest_drift_and_invalid_scales_are_rejected(self):
         base = _load_repo_manifest()
@@ -151,6 +193,19 @@ class RatingLogoBuilderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from build.py"):
                 build.check_js(manifest_path=_write_manifest(tmp, rescaled))
 
+            # Changing a non-tiered source's scale or percent flag updates SOURCE_FORMATS and fails check.
+            rescaled_lb = _mutate_source(_load_repo_manifest(), "letterboxd", scale=10)
+            with self.assertRaisesRegex(ValueError, "differs from build.py"):
+                build.check_js(manifest_path=_write_manifest(tmp, rescaled_lb))
+
+            rescaled_ebert = _mutate_source(_load_repo_manifest(), "rogerebert", scale=5)
+            with self.assertRaisesRegex(ValueError, "differs from build.py"):
+                build.check_js(manifest_path=_write_manifest(tmp, rescaled_ebert))
+
+            pct_mdblist = _mutate_source(_load_repo_manifest(), "mdblist", percent=True)
+            with self.assertRaisesRegex(ValueError, "differs from build.py"):
+                build.check_js(manifest_path=_write_manifest(tmp, pct_mdblist))
+
             # Stale generated JS file must be detected.
             stale = Path(tmp) / "stale.js"
             stale.write_text(
@@ -213,8 +268,40 @@ class RatingLogoBuilderTest(unittest.TestCase):
         iife_start = js_text.index("(() => {")
         executable = js_text[iife_start:]
 
-        for forbidden in ("fetch(", "XMLHttpRequest", "sendBeacon", "WebSocket", "EventSource", "GM_"):
+        for forbidden in (
+            "XMLHttpRequest",
+            "sendBeacon",
+            "WebSocket",
+            "EventSource",
+            "GM_",
+            "GM.",
+            "importScripts",
+        ):
             self.assertNotIn(forbidden, executable)
+
+        # No bare fetch(...) or origFetch(...) calls — only wrapped origFetch passthrough
+        # and the single strictly same-origin /api/v2/capabilities/ratings lookup.
+        self.assertEqual(re.findall(r"(?<![.\w])fetch\s*\(", executable), [])
+        self.assertEqual(re.findall(r"\borigFetch\s*\(", executable), [])
+
+        orig_fetch_calls = re.findall(r"\borigFetch\.[A-Za-z]+\([^;)\n]*(?:\)|\{)", executable)
+        allowed_passthrough = "origFetch.apply(scope, arguments)"
+        allowed_capabilities = "origFetch.call(scope, origin + CAPABILITIES_PATH, {"
+        self.assertTrue(orig_fetch_calls, "expected wrapped origFetch calls")
+        for call in orig_fetch_calls:
+            self.assertIn(
+                call,
+                (allowed_passthrough, allowed_capabilities),
+                f"unexpected origFetch call: {call!r}",
+            )
+        self.assertEqual(
+            orig_fetch_calls.count(allowed_capabilities),
+            1,
+            "expected exactly one same-origin capabilities fetch call site",
+        )
+        self.assertIn('const CAPABILITIES_PATH = "/api/v2/capabilities/ratings";', executable)
+        self.assertIn("if (parsed.origin !== origin)", executable)
+        self.assertIn('redirect: "manual"', executable)
 
         urls = re.findall(r"https?://[^\s'\"`<>)]+", executable)
         allowed_namespaces = {

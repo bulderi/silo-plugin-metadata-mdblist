@@ -9,8 +9,15 @@ const EXTRAS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(EXTRAS_DIR, "silo-rating-logos.js");
 const SCRIPT_SOURCE = fs.readFileSync(SCRIPT_PATH, "utf8");
 
-/** Minimal DOM + MutationObserver harness to test the emitted browser script verbatim. */
-function createDom({ readyState = "complete", hasHead = true } = {}) {
+/** Minimal DOM + MutationObserver + Fetch harness to test the emitted browser script verbatim. */
+function createDom({
+  readyState = "complete",
+  hasHead = true,
+  fetchImpl = null,
+  origin = "https://silo.example.com",
+  href = null,
+  initialNow = 1_700_000_000_000,
+} = {}) {
   const observers = [];
 
   function notify(record) {
@@ -264,13 +271,31 @@ function createDom({ readyState = "complete", hasHead = true } = {}) {
   }
 
   const forbiddenNetwork = () => {
-    throw new Error("Rating logos script must never perform network requests");
+    throw new Error("Rating logos script must never perform unsolicited network requests");
   };
 
-  const context = vm.createContext({
+  let nowMs = initialNow;
+  class MockDate extends Date {
+    static now() {
+      return nowMs;
+    }
+  }
+
+  const location = {
+    origin,
+    href: href || `${origin}/`,
+  };
+
+  const sandbox = {
     document,
+    location,
     MutationObserver: MockMutationObserver,
-    fetch: forbiddenNetwork,
+    fetch: fetchImpl || forbiddenNetwork,
+    URL,
+    Response,
+    Headers,
+    Request,
+    Date: MockDate,
     XMLHttpRequest: forbiddenNetwork,
     WebSocket: forbiddenNetwork,
     navigator: { sendBeacon: forbiddenNetwork },
@@ -278,13 +303,27 @@ function createDom({ readyState = "complete", hasHead = true } = {}) {
     Object,
     Number,
     Boolean,
-  });
+  };
+  const context = vm.createContext(sandbox);
+  const vmWindow = vm.runInContext("globalThis.window = globalThis; globalThis", context);
 
   function runScript() {
     vm.runInContext(SCRIPT_SOURCE, context, { filename: SCRIPT_PATH });
   }
 
-  return { document, body, head, makeRatingEntry, runScript, observers };
+  return {
+    document,
+    body,
+    head,
+    window: vmWindow,
+    location,
+    advanceTime: (ms) => {
+      nowMs += ms;
+    },
+    makeRatingEntry,
+    runScript,
+    observers,
+  };
 }
 
 function assertUntagged(el) {
@@ -475,4 +514,740 @@ test("supports document-start userscript loading before head or body exists", ()
   const later = makeRatingEntry("MAL", "8.4");
   body.appendChild(later.wrapper);
   assert.equal(later.wrapper.getAttribute("data-srl-source"), "myanimelist");
+});
+
+function jsonResponse(payload, { status = 200, statusText = "OK", headers = {} } = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    statusText,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...headers,
+    },
+  });
+}
+
+const ALL_CAPABILITY_SOURCES = [
+  { source: "imdb", name: "IMDb" },
+  { source: "tmdb", name: "TMDB" },
+  { source: "letterboxd", name: "Letterboxd" },
+  { source: "rt_critic", name: "RT" },
+  { source: "rt_audience", name: "RT Audience" },
+  { source: "metacritic", name: "Metacritic" },
+  { source: "metacritic_user", name: "MC Users" },
+  { source: "rogerebert", name: "Roger Ebert" },
+  { source: "myanimelist", name: "MAL" },
+  { source: "mdblist", name: "MDBList" },
+];
+
+test("expands >3 ratings in capability order with exact Silo formatting and tags them via MutationObserver", async () => {
+  const calls = [];
+  const fetchImpl = async function (input, init) {
+    const url = typeof input === "string" ? input : input.url || input.href;
+    calls.push({ url, init, thisArg: this });
+    if (url.endsWith("/api/v2/capabilities/ratings")) {
+      return jsonResponse({ state: "available", sources: ALL_CAPABILITY_SOURCES });
+    }
+    if (url.endsWith("/api/v2/catalog/items/movie-123")) {
+      return jsonResponse(
+        {
+          id: "movie-123",
+          title: "Jaws",
+          ratings: [
+            { source: "imdb", name: "IMDb", score: 81, display: "8.1" },
+            { source: "tmdb", name: "TMDB", score: 76, display: "7.6" },
+            { source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" },
+          ],
+          // Deliberately out of order to prove output follows capabilities.sources order.
+          rating_sources: [
+            { source: "mdblist", score: 86.6 },
+            { source: "myanimelist", score: 89, votes: 12000 },
+            { source: "rogerebert", score: 87.5 },
+            { source: "metacritic_user", score: 60.4, votes: 420 },
+            { source: "metacritic", score: 87, votes: 21 },
+            { source: "rt_audience", score: 59.4, votes: 950000 },
+            { source: "rt_critic", score: 93, votes: 102 },
+            { source: "letterboxd", score: 80, votes: 876082 },
+            { source: "tmdb", score: 76, votes: 10114 },
+            { source: "imdb", score: 81, votes: 673852 },
+          ],
+        },
+        {
+          headers: {
+            "content-length": "999",
+            "content-encoding": "br",
+            "x-silo-request": "req-1",
+          },
+        },
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  const { window, body, makeRatingEntry, runScript } = createDom({ fetchImpl });
+  runScript();
+
+  // Warm cache via Silo's own capabilities fetch; Silo's own response stays readable.
+  const capRes = await window.fetch("/api/v2/capabilities/ratings");
+  assert.equal(capRes.status, 200);
+  const capJson = await capRes.json();
+  assert.equal(capJson.sources.length, 10);
+
+  // Fetch title detail: should reuse cached capabilities without a second capabilities call.
+  const itemRes = await window.fetch("/api/v2/catalog/items/movie-123");
+  assert.equal(itemRes.status, 200);
+  assert.equal(itemRes.headers.get("content-length"), null, "drops stale content-length");
+  assert.equal(itemRes.headers.get("content-encoding"), null, "drops stale content-encoding");
+  assert.equal(itemRes.headers.get("x-silo-request"), "req-1", "preserves other headers");
+  assert.match(itemRes.headers.get("content-type"), /application\/json/i);
+
+  const item = await itemRes.json();
+  assert.equal(item.id, "movie-123");
+  assert.equal(item.title, "Jaws");
+  assert.deepEqual(item.ratings, [
+    { source: "imdb", name: "IMDb", score: 81, display: "8.1" },
+    { source: "tmdb", name: "TMDB", score: 76, display: "7.6" },
+    { source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" },
+    { source: "rt_critic", name: "RT", score: 93, display: "93%" },
+    { source: "rt_audience", name: "RT Audience", score: 59.4, display: "59%" },
+    { source: "metacritic", name: "Metacritic", score: 87, display: "87" },
+    { source: "metacritic_user", name: "MC Users", score: 60.4, display: "6.0" },
+    { source: "rogerebert", name: "Roger Ebert", score: 87.5, display: "3.5" },
+    { source: "myanimelist", name: "MAL", score: 89, display: "8.9" },
+    { source: "mdblist", name: "MDBList", score: 86.6, display: "87" },
+  ]);
+
+  assert.equal(
+    calls.filter((c) => c.url.includes("/api/v2/capabilities/ratings")).length,
+    1,
+    "reuses cached capabilities without an extra request",
+  );
+  assert.equal(calls[0].thisArg, window, "preserves window as fetch receiver");
+
+  // Render every expanded rating entry as Silo's ScoreRow/RatingEntry does and
+  // verify the MutationObserver seamlessly tags all logo sources and tiers.
+  const rendered = item.ratings.map((r) => {
+    const entry = makeRatingEntry(r.name, r.display, { isTmdb: r.source === "tmdb" });
+    body.appendChild(entry.wrapper);
+    return { rating: r, wrapper: entry.wrapper };
+  });
+
+  const expectedTags = {
+    imdb: ["imdb", "md", null],
+    tmdb: null,
+    letterboxd: ["letterboxd", "md", null],
+    rt_critic: ["rt_critic", "md", "fresh"],
+    rt_audience: ["rt_audience", "md", "rotten"],
+    metacritic: ["metacritic", "md", "high"],
+    metacritic_user: ["metacritic_user", "md", "mid"],
+    rogerebert: ["rogerebert", "md", null],
+    myanimelist: ["myanimelist", "md", null],
+    mdblist: ["mdblist", "md", null],
+  };
+
+  for (const { rating, wrapper } of rendered) {
+    const expected = expectedTags[rating.source];
+    if (expected === null) {
+      assertUntagged(wrapper);
+      continue;
+    }
+    const [wantSource, wantSize, wantTier] = expected;
+    assert.equal(wrapper.getAttribute("data-srl-source"), wantSource, `${rating.source} source`);
+    assert.equal(wrapper.getAttribute("data-srl-size"), wantSize, `${rating.source} size`);
+    assert.equal(wrapper.getAttribute("data-srl-tier"), wantTier, `${rating.source} tier`);
+  }
+});
+
+test("formats scale 5/4/10/100/percent scores, drops invalid/out-of-range scores, and skips unknown sources", async () => {
+  const fetchImpl = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.endsWith("/api/v2/capabilities/ratings")) {
+      return jsonResponse({
+        state: "available",
+        sources: [
+          { source: "imdb", name: "IMDb" },
+          { source: "tmdb", name: "TMDB" },
+          { source: "rt_critic", name: "RT" },
+          { source: "letterboxd", name: "Letterboxd" },
+          { source: "rogerebert", name: "Roger Ebert" },
+          { source: "trakt", name: "Trakt" },
+          { source: "myanimelist", name: "MAL" },
+          { source: "metacritic", name: "Metacritic" },
+          { source: "metacritic_user", name: "MC Users" },
+          { source: "rt_audience", name: "RT Audience" },
+          { source: "mdblist", name: "MDBList" },
+        ],
+      });
+    }
+    return jsonResponse({
+      id: "edge-1",
+      ratings: [
+        { source: "imdb", name: "IMDb", score: 80, display: "8.0" },
+        { source: "tmdb", name: "TMDB", score: 75, display: "7.5" },
+        { source: "rt_critic", name: "RT", score: 90, display: "90%" },
+      ],
+      rating_sources: [
+        { source: "imdb", score: 80 },
+        { source: "tmdb", score: 75 },
+        { source: "rt_critic", score: 90 },
+        { source: "letterboxd", score: 83 }, // 83 * 5 / 100 = 4.15 -> "4.2"
+        { source: "rogerebert", score: 100 }, // 100 * 4 / 100 = 4.0 -> "4.0"
+        { source: "trakt", score: 91 }, // unknown format -> skip
+        { source: "myanimelist", score: -0.1 }, // < 0 -> drop
+        { source: "metacritic", score: 100.1 }, // > 100 -> drop
+        { source: "metacritic_user", score: null }, // non-number -> drop
+        { source: "rt_audience", score: "88" }, // string -> drop
+        { source: "mdblist", score: 0 }, // 0 is in [0, 100] -> "0"
+      ],
+    });
+  };
+
+  const { window, runScript } = createDom({ fetchImpl });
+  runScript();
+
+  // Detached fetch call (without window receiver) still works without Illegal invocation.
+  const detachedFetch = window.fetch;
+  const res = await detachedFetch("/api/v2/catalog/items/edge-1");
+  const item = await res.json();
+  assert.deepEqual(item.ratings, [
+    { source: "imdb", name: "IMDb", score: 80, display: "8.0" },
+    { source: "tmdb", name: "TMDB", score: 75, display: "7.5" },
+    { source: "rt_critic", name: "RT", score: 90, display: "90%" },
+    { source: "letterboxd", name: "Letterboxd", score: 83, display: "4.2" },
+    { source: "rogerebert", name: "Roger Ebert", score: 100, display: "4.0" },
+    { source: "mdblist", name: "MDBList", score: 0, display: "0" },
+  ]);
+
+  // Also verify runtime-level NaN and Infinity scores are dropped if produced by response.json().
+  const nanFetch = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.endsWith("/api/v2/capabilities/ratings")) {
+      return jsonResponse({
+        state: "available",
+        sources: [
+          { source: "letterboxd", name: "" }, // empty name falls back to SOURCE_FORMATS.letterboxd.name
+          { source: "metacritic", name: "Metacritic" },
+          { source: "mdblist", name: "MDBList" },
+        ],
+      });
+    }
+    const payload = {
+      id: "nan-1",
+      ratings: [{ source: "imdb", name: "IMDb", score: 80, display: "8.0" }],
+      rating_sources: [
+        { source: "imdb", score: 80 },
+        { source: "letterboxd", score: 80 },
+        { source: "metacritic", score: Number.NaN },
+        { source: "mdblist", score: Number.POSITIVE_INFINITY },
+      ],
+    };
+    return {
+      status: 200,
+      statusText: "OK",
+      headers: new Headers({ "content-type": "application/json" }),
+      clone() {
+        return { json: async () => payload };
+      },
+    };
+  };
+  const nanDom = createDom({ fetchImpl: nanFetch });
+  nanDom.runScript();
+  const nanRes = await nanDom.window.fetch("/api/v2/catalog/items/nan-1");
+  assert.deepEqual((await nanRes.json()).ratings, [
+    { source: "imdb", name: "IMDb", score: 80, display: "8.0" },
+    { source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" },
+  ]);
+});
+
+test("respects enabled capabilities for admins and leaves disabled rating_sources hidden", async () => {
+  let capabilitiesSources = [
+    { source: "letterboxd", name: "Letterboxd" },
+    { source: "metacritic", name: "Metacritic" },
+    { source: "rogerebert", name: "Roger Ebert" },
+  ];
+
+  let lastOriginalResponse = null;
+  const fetchImpl = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.endsWith("/api/v2/capabilities/ratings")) {
+      return jsonResponse({ state: "available", sources: capabilitiesSources });
+    }
+    lastOriginalResponse = jsonResponse({
+      id: "admin-item",
+      ratings: [
+        { source: "imdb", name: "IMDb", score: 81, display: "8.1" },
+        { source: "tmdb", name: "TMDB", score: 76, display: "7.6" },
+        { source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" },
+      ],
+      // Admin response contains every stored rating source, including disabled ones.
+      rating_sources: [
+        { source: "imdb", score: 81 },
+        { source: "tmdb", score: 76 },
+        { source: "letterboxd", score: 80 },
+        { source: "rt_critic", score: 93 },
+        { source: "rt_audience", score: 88 },
+        { source: "metacritic", score: 87 },
+        { source: "metacritic_user", score: 82 },
+        { source: "rogerebert", score: 75 },
+        { source: "myanimelist", score: 89 },
+        { source: "mdblist", score: 86 },
+      ],
+    });
+    return lastOriginalResponse;
+  };
+
+  const { window, runScript } = createDom({ fetchImpl });
+  runScript();
+
+  const res = await window.fetch("/api/v2/catalog/items/admin-item");
+  const item = await res.json();
+  assert.deepEqual(
+    item.ratings.map((r) => [r.source, r.display]),
+    [
+      ["imdb", "8.1"],
+      ["tmdb", "7.6"],
+      ["letterboxd", "4.0"],
+      ["metacritic", "87"],
+      ["rogerebert", "3.0"],
+    ],
+  );
+
+  // If admin disables everything except Letterboxd (already in the top 3),
+  // return the exact original Response object untouched.
+  capabilitiesSources = [{ source: "letterboxd", name: "Letterboxd" }];
+  await window.fetch("/api/v2/admin/settings/ratings", { method: "PUT", body: "{}" });
+  const untouched = await window.fetch("/api/v2/catalog/items/admin-item");
+  assert.equal(untouched, lastOriginalResponse, "returns original Response when nothing to append");
+  const untouchedJson = await untouched.json();
+  assert.equal(untouchedJson.ratings.length, 3);
+});
+
+test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth headers, honors TTL, and invalidates on admin writes", async () => {
+  let capCalls = [];
+  let pendingCapResolve = null;
+  let currentEnabled = [
+    { source: "letterboxd", name: "Letterboxd" },
+    { source: "metacritic", name: "Metacritic" },
+  ];
+
+  const makeItemPayload = (id) => ({
+    id,
+    ratings: [
+      { source: "imdb", name: "IMDb", score: 81, display: "8.1" },
+      { source: "tmdb", name: "TMDB", score: 76, display: "7.6" },
+      { source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" },
+    ],
+    rating_sources: [
+      { source: "imdb", score: 81 },
+      { source: "tmdb", score: 76 },
+      { source: "letterboxd", score: 80 },
+      { source: "metacritic", score: 87 },
+      { source: "myanimelist", score: 89 },
+    ],
+  });
+
+  const fetchImpl = (input, init) => {
+    const url = typeof input === "string" ? input : input.url || input.href;
+    if (url.endsWith("/api/v2/capabilities/ratings")) {
+      capCalls.push({ url, init });
+      if (pendingCapResolve) {
+        return new Promise((resolve) => {
+          pendingCapResolve(resolve);
+        });
+      }
+      return Promise.resolve(jsonResponse({ state: "available", sources: currentEnabled }));
+    }
+    if (url.includes("/api/v2/admin/")) {
+      return Promise.resolve(jsonResponse({ ok: true }));
+    }
+    const id = url.split("/").pop();
+    return Promise.resolve(jsonResponse(makeItemPayload(id)));
+  };
+
+  const { window, advanceTime, runScript } = createDom({
+    fetchImpl,
+    href: "https://silo.example.com/movies/item-1",
+  });
+  runScript();
+
+  // Hold the first deep-link capabilities fetch open while two item requests arrive concurrently.
+  let releaseFirstCap;
+  pendingCapResolve = (resolve) => {
+    releaseFirstCap = () => resolve(jsonResponse({ state: "available", sources: currentEnabled }));
+  };
+
+  const p1 = window.fetch("/api/v2/catalog/items/item-1", {
+    headers: {
+      Authorization: "Bearer secret-jwt",
+      "X-Profile-Id": "profile-42",
+      "X-Profile-Token": "profile-tok-9",
+      "X-Device-Id": "dev-123",
+      "X-Silo-Device-Id": "silo-dev-456",
+      "X-Silo-Client": "web",
+      "X-Api-Key": "do-not-forward",
+      "X-CSRF-Token": "do-not-forward",
+      "X-User-Id": "do-not-forward",
+      "If-None-Match": '"etag-item-1"',
+      "X-Trace-Id": "do-not-forward",
+    },
+  });
+  const p2 = window.fetch(
+    new Request("https://silo.example.com/api/v2/catalog/items/item-2", {
+      headers: { Authorization: "Bearer secret-jwt" },
+    }),
+  );
+
+  // Yield microtasks so both item responses clone/parse and join the single capabilities request.
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(capCalls.length, 1, "deduplicates concurrent deep-link capabilities calls to 1");
+  assert.equal(capCalls[0].url, "https://silo.example.com/api/v2/capabilities/ratings");
+  assert.equal(capCalls[0].init.method, "GET");
+  assert.equal(capCalls[0].init.credentials, "same-origin");
+  assert.equal(capCalls[0].init.redirect, "manual");
+  assert.deepEqual(
+    { ...capCalls[0].init.headers },
+    {
+      accept: "application/json",
+      authorization: "Bearer secret-jwt",
+      "x-profile-id": "profile-42",
+      "x-profile-token": "profile-tok-9",
+      "x-device-id": "dev-123",
+      "x-silo-device-id": "silo-dev-456",
+      "x-silo-client": "web",
+    },
+  );
+
+  pendingCapResolve = null;
+  releaseFirstCap();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual(
+    (await r1.json()).ratings.map((r) => r.source),
+    ["imdb", "tmdb", "letterboxd", "metacritic"],
+  );
+  assert.deepEqual(
+    (await r2.json()).ratings.map((r) => r.source),
+    ["imdb", "tmdb", "letterboxd", "metacritic"],
+  );
+
+  // Subsequent fetch within 60s TTL reuses cache without another capabilities request.
+  advanceTime(59_000);
+  const r3 = await window.fetch("/api/v2/catalog/items/item-3");
+  assert.equal((await r3.json()).ratings.length, 4);
+  assert.equal(capCalls.length, 1);
+
+  // After 60s TTL expires, next item refreshes capabilities.
+  advanceTime(2_000);
+  const r4 = await window.fetch("/api/v2/catalog/items/item-4");
+  assert.equal((await r4.json()).ratings.length, 4);
+  assert.equal(capCalls.length, 2);
+
+  // Admin settings write immediately invalidates cache so updated ratings show without waiting for TTL.
+  currentEnabled = [
+    { source: "letterboxd", name: "Letterboxd" },
+    { source: "myanimelist", name: "MAL" },
+  ];
+  await window.fetch("/api/v2/admin/settings/ratings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: ["letterboxd", "myanimelist"] }),
+  });
+  const r5 = await window.fetch("/api/v2/catalog/items/item-5");
+  assert.equal(capCalls.length, 3);
+  assert.deepEqual(
+    (await r5.json()).ratings.map((r) => r.source),
+    ["imdb", "tmdb", "letterboxd", "myanimelist"],
+  );
+
+  // Race guard: a capabilities fetch that started BEFORE an admin write must not repopulate cache.
+  advanceTime(61_000);
+  let releaseStaleCap;
+  pendingCapResolve = (resolve) => {
+    releaseStaleCap = () =>
+      resolve(
+        jsonResponse({
+          state: "available",
+          sources: [{ source: "letterboxd", name: "Letterboxd" }],
+        }),
+      );
+  };
+  const staleCapPromise = window.fetch("/api/v2/capabilities/ratings");
+  await new Promise((r) => setTimeout(r, 5));
+  currentEnabled = [
+    { source: "letterboxd", name: "Letterboxd" },
+    { source: "metacritic", name: "Metacritic" },
+    { source: "myanimelist", name: "MAL" },
+  ];
+  await window.fetch("/api/v2/admin/settings", { method: "PATCH", body: "{}" });
+  pendingCapResolve = null;
+  releaseStaleCap();
+  await staleCapPromise;
+
+  const r6 = await window.fetch("/api/v2/catalog/items/item-6");
+  assert.deepEqual(
+    (await r6.json()).ratings.map((r) => r.source),
+    ["imdb", "tmdb", "letterboxd", "metacritic", "myanimelist"],
+  );
+
+  // Concurrent Silo capabilities fetch + item fetch deduplicate to a single capabilities request.
+  advanceTime(61_000);
+  const capCountBeforeConcurrent = capCalls.length;
+  let releaseSiloCap;
+  pendingCapResolve = (resolve) => {
+    releaseSiloCap = () =>
+      resolve(
+        jsonResponse({
+          state: "available",
+          sources: [
+            { source: "letterboxd", name: "Letterboxd" },
+            { source: "metacritic", name: "Metacritic" },
+          ],
+        }),
+      );
+  };
+  const siloCapReq = window.fetch("/api/v2/capabilities/ratings");
+  const concurrentItemReq = window.fetch(
+    new URL("/api/v2/catalog/items/item-7", "https://silo.example.com"),
+    {
+      headers: [
+        ["Authorization", "Bearer tuple-tok"],
+        ["X-Profile-Id", "p-9"],
+      ],
+    },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    capCalls.length,
+    capCountBeforeConcurrent + 1,
+    "item fetch joins Silo's in-flight capabilities request instead of issuing a second one",
+  );
+  pendingCapResolve = null;
+  releaseSiloCap();
+  const [siloCapRes, concurrentItemRes] = await Promise.all([siloCapReq, concurrentItemReq]);
+  assert.equal((await siloCapRes.json()).sources.length, 2);
+  assert.deepEqual(
+    (await concurrentItemRes.json()).ratings.map((r) => r.source),
+    ["imdb", "tmdb", "letterboxd", "metacritic"],
+  );
+
+  // Headers instance + explicit credentials: "omit" are respected on deep-link fetch,
+  // while non-Silo headers (such as X-Active-Profile or X-CSRF-Token) are dropped.
+  advanceTime(61_000);
+  const r8 = await window.fetch("/api/v2/catalog/items/item-8", {
+    credentials: "omit",
+    headers: new Headers({
+      Authorization: "Bearer hdr-tok",
+      "X-Profile-Token": "ptok-kids",
+      "X-Device-Id": "dev-kids",
+      "X-Active-Profile": "drop-me",
+      "X-CSRF-Token": "drop-me",
+      "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT",
+    }),
+  });
+  assert.equal((await r8.json()).ratings.length, 5);
+  const hdrCapCall = capCalls[capCalls.length - 1];
+  assert.equal(hdrCapCall.init.credentials, "omit");
+  assert.deepEqual(
+    { ...hdrCapCall.init.headers },
+    {
+      accept: "application/json",
+      authorization: "Bearer hdr-tok",
+      "x-profile-token": "ptok-kids",
+      "x-device-id": "dev-kids",
+    },
+  );
+
+  // Header tuple arrays also forward Silo session headers and drop unrelated headers.
+  advanceTime(61_000);
+  const r9 = await window.fetch("/api/v2/catalog/items/item-9", {
+    headers: [
+      ["Authorization", "Bearer tuple-tok"],
+      ["X-Profile-Id", "p-9"],
+      ["X-Silo-Device-Id", "sdev-9"],
+      ["X-Api-Key", "skip-me"],
+      ["X-Request-Id", "skip-me"],
+    ],
+  });
+  assert.equal((await r9.json()).ratings.length, 5);
+  const tupleCapCall = capCalls[capCalls.length - 1];
+  assert.equal(tupleCapCall.init.credentials, "same-origin");
+  assert.deepEqual(
+    { ...tupleCapCall.init.headers },
+    {
+      accept: "application/json",
+      authorization: "Bearer tuple-tok",
+      "x-profile-id": "p-9",
+      "x-silo-device-id": "sdev-9",
+    },
+  );
+});
+
+test("fails open on errors, non-JSON, cross-origin URLs, non-GET requests, and item sub-routes", async () => {
+  let capFetches = 0;
+  let capMode = "ok";
+  const originals = new Map();
+
+  const expandablePayload = {
+    id: "123",
+    ratings: [
+      { source: "imdb", name: "IMDb", score: 81, display: "8.1" },
+      { source: "tmdb", name: "TMDB", score: 76, display: "7.6" },
+      { source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" },
+    ],
+    rating_sources: [
+      { source: "imdb", score: 81 },
+      { source: "tmdb", score: 76 },
+      { source: "letterboxd", score: 80 },
+      { source: "metacritic", score: 87 },
+    ],
+  };
+
+  const fetchImpl = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url || input.href;
+    const method = (init && init.method) || (typeof input === "object" && input.method) || "GET";
+
+    if (url.endsWith("/api/v2/capabilities/ratings")) {
+      capFetches += 1;
+      if (capMode === "throw") throw new Error("network down");
+      if (capMode === "500") return new Response("boom", { status: 500 });
+      if (capMode === "unavailable") {
+        return jsonResponse({
+          state: "unavailable",
+          sources: [
+            { source: "letterboxd", name: "Letterboxd" },
+            { source: "metacritic", name: "Metacritic" },
+          ],
+        });
+      }
+      if (capMode === "loading") {
+        return jsonResponse({
+          state: "loading",
+          sources: [
+            { source: "letterboxd", name: "Letterboxd" },
+            { source: "metacritic", name: "Metacritic" },
+          ],
+        });
+      }
+      if (capMode === "omitted-state") {
+        return jsonResponse({
+          sources: [
+            { source: "letterboxd", name: "Letterboxd" },
+            { source: "metacritic", name: "Metacritic" },
+          ],
+        });
+      }
+      if (capMode === "bad-json") {
+        return new Response("<html>error</html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      return jsonResponse({
+        state: "available",
+        sources: [
+          { source: "letterboxd", name: "Letterboxd" },
+          { source: "metacritic", name: "Metacritic" },
+        ],
+      });
+    }
+
+    let res;
+    if (url.includes("/items/http-500")) {
+      res = jsonResponse(expandablePayload, { status: 500, statusText: "Internal Server Error" });
+    } else if (url.includes("/items/html-200")) {
+      res = new Response("<!doctype html><html></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    } else if (url.includes("/items/bad-json")) {
+      res = new Response("{not valid json", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    } else if (url.includes("/items/no-extra")) {
+      res = jsonResponse({
+        id: "no-extra",
+        ratings: expandablePayload.ratings,
+        rating_sources: expandablePayload.rating_sources.slice(0, 3),
+      });
+    } else if (url.includes("/items/net-fail")) {
+      throw new TypeError("Failed to fetch");
+    } else {
+      res = jsonResponse(expandablePayload);
+    }
+    originals.set(`${method}:${url}`, res);
+    return res;
+  };
+
+  const { window, runScript } = createDom({ fetchImpl });
+  runScript();
+
+  // 1. Cross-origin requests (absolute & protocol-relative) pass straight through untouched.
+  const crossAbs = await window.fetch("https://other.example/api/v2/catalog/items/123");
+  assert.equal(crossAbs, originals.get("GET:https://other.example/api/v2/catalog/items/123"));
+  const crossProto = await window.fetch("//other.example/api/v2/catalog/items/123");
+  assert.equal(crossProto, originals.get("GET://other.example/api/v2/catalog/items/123"));
+
+  // 2. Non-GET requests to catalog items pass straight through untouched.
+  const postRes = await window.fetch("/api/v2/catalog/items/123", { method: "POST" });
+  assert.equal(postRes, originals.get("POST:/api/v2/catalog/items/123"));
+  const delRes = await window.fetch(
+    new Request("https://silo.example.com/api/v2/catalog/items/123", { method: "DELETE" }),
+  );
+  assert.equal(delRes, originals.get("DELETE:https://silo.example.com/api/v2/catalog/items/123"));
+
+  // 3. Sub-routes and non-matching paths pass straight through untouched.
+  for (const path of [
+    "/api/v2/catalog/items/123/stream",
+    "/api/v2/catalog/items/123/episodes",
+    "/api/v2/catalog/items/",
+    "/api/v2/catalog/items",
+    "/api/v2/home",
+  ]) {
+    const r = await window.fetch(path);
+    assert.equal(r, originals.get(`GET:${path}`), `ignores ${path}`);
+  }
+
+  // 4. Non-200, HTML 200, malformed JSON, and non-expandable payloads fail open without fetching capabilities.
+  const r500 = await window.fetch("/api/v2/catalog/items/http-500");
+  assert.equal(r500, originals.get("GET:/api/v2/catalog/items/http-500"));
+
+  const rHtml = await window.fetch("/api/v2/catalog/items/html-200");
+  assert.equal(rHtml, originals.get("GET:/api/v2/catalog/items/html-200"));
+  assert.equal(await rHtml.text(), "<!doctype html><html></html>");
+
+  const rBadJson = await window.fetch("/api/v2/catalog/items/bad-json");
+  assert.equal(rBadJson, originals.get("GET:/api/v2/catalog/items/bad-json"));
+  assert.equal(await rBadJson.text(), "{not valid json");
+
+  const rNoExtra = await window.fetch("/api/v2/catalog/items/no-extra");
+  assert.equal(rNoExtra, originals.get("GET:/api/v2/catalog/items/no-extra"));
+
+  assert.equal(capFetches, 0, "none of the ignored/invalid requests triggered a capabilities fetch");
+
+  // 5. Network failure on item fetch propagates unchanged.
+  await assert.rejects(() => window.fetch("/api/v2/catalog/items/net-fail"), /Failed to fetch/);
+
+  // 6. Deep-link capabilities failures (including non-"available" state) fail open.
+  for (const mode of ["throw", "500", "unavailable", "loading", "bad-json"]) {
+    capMode = mode;
+    const res = await window.fetch("/api/v2/catalog/items/123");
+    assert.equal(res, originals.get("GET:/api/v2/catalog/items/123"), `fails open on capMode=${mode}`);
+    assert.equal((await res.json()).ratings.length, 3);
+  }
+
+  // 7. Omitted `state` in capabilities payload is accepted and expands ratings.
+  capMode = "omitted-state";
+  const omittedStateRes = await window.fetch("/api/v2/catalog/items/123");
+  assert.equal((await omittedStateRes.json()).ratings.length, 4);
+
+  // Invalidate via same-origin admin write, then verify normal state="available" + cross-origin guard.
+  await window.fetch("/api/v2/admin/settings", { method: "PUT" });
+  capMode = "ok";
+  const recovered = await window.fetch("/api/v2/catalog/items/123");
+  assert.equal((await recovered.json()).ratings.length, 4);
+  const countBeforeCrossAdmin = capFetches;
+  await window.fetch("https://other.example/api/v2/admin/settings", { method: "PUT" });
+  const stillCached = await window.fetch("/api/v2/catalog/items/123");
+  assert.equal((await stillCached.json()).ratings.length, 4);
+  assert.equal(capFetches, countBeforeCrossAdmin, "cross-origin admin PUT does not clear cache");
 });

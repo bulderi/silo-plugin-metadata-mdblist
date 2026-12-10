@@ -10,6 +10,9 @@ with embedded SVG data URIs and CSS rules:
      data:image/svg+xml URIs and Metacritic's official score colors, while
      leaving unknown sources and partial names untouched in Silo's native
      typography.
+  3. Wraps same-origin window.fetch calls to /api/v2/catalog/items/<id> and
+     /api/v2/capabilities/ratings to append enabled rating_sources beyond
+     Silo's 3-rating title-page cap, formatted identically to Silo.
 
 Display names, scales, and percent flags for declared Rating Sources come
 directly from manifest.json so renaming, rescaling, adding, or removing a
@@ -37,17 +40,13 @@ DEFAULT_MANIFEST = REPO_ROOT / "manifest.json"
 DEFAULT_LOGOS_DIR = EXTRAS / "logos"
 DEFAULT_RUNTIME_TEMPLATE = EXTRAS / "runtime.js"
 DEFAULT_OUTPUT_JS = EXTRAS / "silo-rating-logos.js"
-SCRIPT_VERSION = "2.0.0"
+SCRIPT_VERSION = "2.1.0"
 
 SVG_NS = "http://www.w3.org/2000/svg"
 XLINK_NS = "http://www.w3.org/1999/xlink"
 
 ET.register_namespace("", SVG_NS)
 ET.register_namespace("xlink", XLINK_NS)
-
-# Built-in marks Silo names itself without a manifest declaration (TMDB already
-# renders its own <img> logo in Silo).
-BUILTIN_MARKS: dict[str, str] = {"imdb": "IMDb"}
 
 # Wordmarks match TMDB's height (h-2.5 = 0.625rem, h-2 = 0.5rem).
 # Compact icons draw slightly taller so they match wordmarks visually.
@@ -87,7 +86,14 @@ class ManifestSource:
     id: str
     name: str
     scale: float
-    percent: bool
+    percent: bool = False
+
+    def to_format_json(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "scale": _json_number(self.scale),
+            "percent": self.percent,
+        }
 
 
 @dataclass(frozen=True)
@@ -122,6 +128,10 @@ def _fmt_num(value: float) -> str:
     if value == int(value):
         return str(int(value))
     return f"{value:.4f}".rstrip("0").rstrip(".")
+
+
+def _json_number(value: float) -> int | float:
+    return int(value) if value == int(value) else value
 
 
 def _transform_imdb(root: ET.Element, _asset: LogoAsset) -> None:
@@ -248,6 +258,16 @@ SOURCE_SPECS: dict[str, SourceSpec] = {
     "mdblist": SourceSpec(logo="mdblist"),
 }
 
+# Built-in Rating Sources Silo provides without a manifest declaration.
+BUILTIN_SOURCES: tuple[ManifestSource, ...] = (
+    ManifestSource(id="imdb", name="IMDb", scale=10.0, percent=False),
+    ManifestSource(id="tmdb", name="TMDB", scale=10.0, percent=False),
+)
+# Built-in marks handled by SOURCE_SPECS (TMDB renders its own <img> logo in Silo).
+BUILTIN_MARKS: dict[str, str] = {
+    src.id: src.name for src in BUILTIN_SOURCES if src.id in SOURCE_SPECS
+}
+
 MC_TIER_COLORS: tuple[tuple[Tier, str], ...] = (
     (Tier.HIGH, "#00CE7A"),
     (Tier.MID, "#FFBD3F"),
@@ -300,10 +320,9 @@ def _build_tier_rule(manifest_path: Path, src: ManifestSource, scheme: TierSchem
             raise ValueError(
                 f"{manifest_path}: rating_sources[{src.id!r}] must not use percent=true"
             )
-        max_val = int(src.scale) if src.scale == int(src.scale) else src.scale
         return TierRule(
             percent=False,
-            max_value=max_val,
+            max_value=_json_number(src.scale),
             tiers=(
                 (round(src.scale * 0.61, 4), Tier.HIGH),
                 (round(src.scale * 0.40, 4), Tier.MID),
@@ -311,6 +330,21 @@ def _build_tier_rule(manifest_path: Path, src: ManifestSource, scheme: TierSchem
             ),
         )
     raise ValueError(f"unknown tier scheme {scheme!r} for {src.id!r}")
+
+
+def resolve_source_formats(
+    manifest_path: Path = DEFAULT_MANIFEST,
+) -> dict[str, dict[str, object]]:
+    """Return {source_id: {name, scale, percent}} for built-ins and manifest rating_sources."""
+    declared = _load_manifest_rating_sources(manifest_path)
+    sources: dict[str, ManifestSource] = {src.id: src for src in BUILTIN_SOURCES}
+    for source_id, src in declared.items():
+        if source_id in sources:
+            raise ValueError(
+                f"{manifest_path}: rating_sources redeclares built-in id {source_id!r}"
+            )
+        sources[source_id] = src
+    return {source_id: src.to_format_json() for source_id, src in sources.items()}
 
 
 def resolve_marks(
@@ -512,6 +546,7 @@ def _render_runtime(
     runtime_template_path: Path,
     marks: dict[str, str],
     tier_rules: dict[str, dict[str, object]],
+    source_formats: dict[str, dict[str, object]],
     css: str,
 ) -> str:
     template = Path(runtime_template_path).read_text(encoding="utf-8")
@@ -520,6 +555,7 @@ def _render_runtime(
     replacements = {
         "__MARKS_JSON__": json.dumps(marks, ensure_ascii=True, indent=2).replace("\n", "\n  "),
         "__TIER_RULES_JSON__": json.dumps(tier_rules, ensure_ascii=True, indent=2).replace("\n", "\n  "),
+        "__SOURCE_FORMATS_JSON__": json.dumps(source_formats, ensure_ascii=True, indent=2).replace("\n", "\n  "),
         "__CSS_LINES_JSON__": indented_css_lines,
     }
     for placeholder, value in replacements.items():
@@ -536,33 +572,39 @@ def build_js(
 ) -> str:
     """Render the complete self-contained extras/silo-rating-logos.js."""
     marks, suffixes, tier_rules = resolve_marks(manifest_path)
+    source_formats = resolve_source_formats(manifest_path)
     css = _build_css(logos_dir, suffixes)
-    body = _render_runtime(runtime_template_path, marks, tier_rules, css)
+    body = _render_runtime(runtime_template_path, marks, tier_rules, source_formats, css)
 
     header = f"""// ==UserScript==
 // @name         Silo Rating Logos (MDBList Ratings Plus)
 // @namespace    https://github.com/bulderi/silo-plugin-metadata-mdblist
 // @version      {SCRIPT_VERSION}
-// @description  Replace Silo rating source text marks with embedded SVG logos (zero network requests).
+// @description  Show all enabled Silo rating sources on title pages with embedded SVG logos (zero external network requests).
 // @match        https://silo.example.com/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
 /*
- * Rating logos for the Silo web app: IMDb, Letterboxd, Rotten Tomatoes
- * (Tomatometer fresh/rotten and Popcornmeter upright/spilled), Metacritic
- * (square critic icon, circular user icon, and official score colors),
- * Roger Ebert, MyAnimeList, and MDBList.
+ * Rating logos and full enabled ratings for the Silo web app: IMDb, Letterboxd,
+ * Rotten Tomatoes (Tomatometer fresh/rotten and Popcornmeter upright/spilled),
+ * Metacritic (square critic icon, circular user icon, and official score
+ * colors), Roger Ebert, MyAnimeList, and MDBList.
  * Generated by extras/build.py from extras/runtime.js; edit those files, not this one.
  *
- * Offline and self-contained: this script embeds every SVG as a
- * data:image/svg+xml URI and makes zero network requests.
+ * Self-contained with zero external egress: embeds every SVG as a
+ * data:image/svg+xml URI and only ever touches strictly same-origin /api/v2/
+ * requests.
  *
  * Load it through your reverse proxy (<script defer src="...">) or as a
  * browser userscript (Tampermonkey, Violentmonkey, Safari Userscripts); the
  * README's "Rating logos" section shows how.
  *
  * How it works:
+ * - Wraps same-origin window.fetch calls to /api/v2/capabilities/ratings and
+ *   /api/v2/catalog/items/<id>, appending any missing enabled sources from
+ *   rating_sources into ratings in Silo's exact capability order and score
+ *   format (failing open to the untouched response on any error).
  * - Watches Silo's RatingEntry spans with a MutationObserver without deleting,
  *   replacing, or reparenting React-managed DOM nodes.
  * - Stamps data-srl-source, data-srl-size, and score-derived data-srl-tier

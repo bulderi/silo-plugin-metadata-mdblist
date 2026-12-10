@@ -45,8 +45,10 @@ Checked against the official 0.5.2.
   Ebert, and MyAnimeList as well, and declares eight rating sources to Silo,
   Letterboxd first. The official plugin declares three: the two Rotten Tomatoes
   scores and MDBList's.
-- **Rating logos.** `extras/silo-rating-logos.js` shows the logos of IMDb and
-  of the rating sources this build declares in the web app (see
+- **Rating logos and all enabled ratings in the web app.**
+  `extras/silo-rating-logos.js` shows the logos of IMDb and of the rating
+  sources this build declares in the web app, and lifts Silo's three-rating cap
+  on web title pages so every enabled source appears (see
   [Rating logos](#rating-logos)).
 - **Its own plugin.** Its plugin ID is `bulderi.mdblist-plus`, it has its
   own version numbers, and its links point to this fork, so Silo
@@ -93,18 +95,21 @@ plugin.
 3. Check that **MDBList** sits *below* the primary provider, such as TMDB, in
    each movie and series library's metadata provider chain. Silo usually puts
    it there on install.
-4. Turn on **Letterboxd**, and only Letterboxd, under **Settings > Library &
-   Metadata > Ratings**.
+4. Turn on **Letterboxd** under **Settings > Library & Metadata > Ratings**
+   (turn on only Letterboxd unless you also load `extras/silo-rating-logos.js`
+   in the web app; see [Good to know](#good-to-know)).
 5. Run **Bulk Metadata Enrichment** under the admin's scheduled tasks, or wait
    for its hourly run, to look up the titles already in your libraries.
 
 ## Good to know
 
-- **Turn on only Letterboxd.** A title page shows at most three ratings: IMDb,
-  TMDB, then the turned-on sources in declaration order. Silo's built-in NFO
-  provider comes first and declares Rotten Tomatoes, Metacritic, Trakt, and
-  TheTVDB ahead of Letterboxd, so turning on any of them can push Letterboxd
-  off the page.
+- **Silo's server caps title pages at three ratings.** The server returns IMDb,
+  TMDB, then turned-on sources in declaration order, up to three total. Silo's
+  built-in NFO provider comes first and declares Rotten Tomatoes, Metacritic,
+  Trakt, and TheTVDB ahead of Letterboxd, so turning on any of them can push
+  Letterboxd off the page. Loading `extras/silo-rating-logos.js` lifts that cap
+  on web title pages (see [Rating logos](#rating-logos)); native Apple and
+  Android clients still follow the server's three-rating limit.
 - **It never identifies a title.** It looks titles up by the IMDb or TMDB ID
   another provider matched, and returns nothing without one. Its search always
   returns no results.
@@ -126,7 +131,9 @@ plugin.
 
 `extras/silo-rating-logos.js` replaces rating text marks with embedded SVG
 logos wherever Silo shows a rating: title pages, the home hero, the Watch
-Tonight card, and the Watch Together picker. Wordmarks match TMDB's height
+Tonight card, and the Watch Together picker. On web title pages it also shows
+every rating source turned on under **Settings > Library & Metadata > Ratings**,
+beyond the server's three-rating limit. Wordmarks match TMDB's height
 (`0.625rem` on title pages, `0.5rem` on small ratings); compact icons draw
 taller (`0.875rem` and `0.6875rem`) so every logo feels balanced and scales
 with Silo's text-size settings.
@@ -144,12 +151,17 @@ with Silo's text-size settings.
 | MDBList | MDBList's icon |
 
 `extras/silo-rating-logos.js` embeds every SVG inside the file and makes zero
-network requests. Only exact source names get logos, so partial marks such as
-"RT Top Critics" and unknown sources stay in Silo's native text, weight, and
-hero shadow. Screen readers and copy-paste still see the original names, and if
-Silo changes its markup the plain text shows again. The logos are their owners'
-trademarks, taken from the owners' own sites for personal use; the source files
-are in `extras/logos`.
+external network requests. On web title pages, it wraps same-origin `fetch`
+calls to `/api/v2/catalog/items/<id>` and appends missing enabled sources from
+the response's `rating_sources` array in `/api/v2/capabilities/ratings` order.
+If you open a title page directly before Silo loads capabilities, the script
+makes one same-origin GET to `/api/v2/capabilities/ratings`. On any error it
+falls back to Silo's untouched response. Only exact source names get logos, so
+partial marks such as "RT Top Critics" and unknown sources stay in Silo's native
+text, weight, and hero shadow. Screen readers and copy-paste still see the
+original names, and if Silo changes its markup the plain text shows again. The
+logos are their owners' trademarks, taken from the owners' own sites for
+personal use; the source files are in `extras/logos`.
 
 Load the file in one of these ways:
 
@@ -364,11 +376,13 @@ using only the Python 3 standard library. It reads declared rating source names,
 scales, and percent flags from `manifest.json`, prepares the source SVGs in
 `extras/logos` as `data:image/svg+xml` URIs, and bundles them with
 `extras/runtime.js` (a `MutationObserver` that stamps `data-srl-*` attributes
-without deleting, replacing, or reparenting React's DOM nodes and injects a
-`<style>` block drawing logos on `::before`). `make logos-check` verifies that
-the committed script matches `manifest.json`, `extras/runtime.js`, and
-`extras/logos`, runs `extras/test_build.py`, and runs the DOM runtime tests in
-`extras/test_runtime.mjs` with Node.js.
+without deleting, replacing, or reparenting React's DOM nodes, a `<style>`
+block drawing logos on `::before`, and a fail-open same-origin `fetch` wrapper
+that appends enabled `rating_sources` beyond Silo's three-rating cap on title
+pages). `make logos-check` verifies that the committed script matches
+`manifest.json`, `extras/runtime.js`, and `extras/logos`, runs
+`extras/test_build.py`, and runs the runtime tests in `extras/test_runtime.mjs`
+with Node.js.
 
 ### Release
 
