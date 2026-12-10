@@ -55,6 +55,7 @@ class RatingLogoBuilderTest(unittest.TestCase):
                 "RT Audience": "rt_audience",
                 "Metacritic": "metacritic",
                 "MC Users": "metacritic_user",
+                "Roger Ebert": "rogerebert",
                 "MAL": "myanimelist",
                 "MDBList": "mdblist",
             },
@@ -109,10 +110,10 @@ class RatingLogoBuilderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "absent from manifest"):
                 build.resolve_marks(_write_manifest(tmp, removed))
 
-            # Duplicate display name colliding with a text-only source fails.
-            dup_text = _mutate_source(base, "rogerebert", name="IMDb")
+            # Duplicate display name colliding with a built-in mark fails.
+            dup_name = _mutate_source(base, "rogerebert", name="IMDb")
             with self.assertRaisesRegex(ValueError, "duplicate mark display name"):
-                build.resolve_marks(_write_manifest(tmp, dup_text))
+                build.resolve_marks(_write_manifest(tmp, dup_name))
 
             # Invalid scale (<= 0) fails loudly.
             zero_scale = _mutate_source(base, "letterboxd", scale=0)
@@ -166,7 +167,7 @@ class RatingLogoBuilderTest(unittest.TestCase):
         js_text = build.build_js()
         css = _extract_css(js_text)
         uris = re.findall(r'url\("data:image/svg\+xml,([^"]+)"\)', css)
-        # Each of the 10 assets in LOGO_ASSETS should appear exactly once.
+        # Each asset in LOGO_ASSETS should appear exactly once.
         self.assertEqual(len(uris), len(build.LOGO_ASSETS))
         self.assertEqual(len(set(uris)), len(build.LOGO_ASSETS))
         for raw_uri in uris:
@@ -183,6 +184,14 @@ class RatingLogoBuilderTest(unittest.TestCase):
         lb_svg = urllib.parse.unquote(lb_match.group(1))
         self.assertNotIn("#202830", lb_svg)
         self.assertIn("129.847328", lb_svg)
+
+        # Roger Ebert keeps its golden thumbs-up and lightens the RE monogram for dark surfaces.
+        re_match = re.search(r'\[data-srl-source="rogerebert"\][^\{]*\{[^\}]*url\("data:image/svg\+xml,([^"]+)"\)', css)
+        self.assertIsNotNone(re_match)
+        re_svg = urllib.parse.unquote(re_match.group(1))
+        self.assertIn("#b99b68", re_svg)
+        self.assertIn("#f8f6f1", re_svg)
+        self.assertNotIn("#000", re_svg)
 
         # Embedded CSS/SVG data lives below runtime logic so the JS stays readable at the top.
         self.assertLess(js_text.index("function start()"), js_text.index("function embeddedCss()"))

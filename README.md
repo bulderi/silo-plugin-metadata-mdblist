@@ -139,16 +139,17 @@ with Silo's text-size settings.
 | RT Audience | Popcornmeter upright popcorn (60%+) or spilled popcorn (<60%) |
 | Metacritic | Metacritic's square icon, with green (61+), yellow (40–60), or red (<40) score |
 | MC Users | Metacritic's circular icon, with green (6.1+), yellow (4.0–6.0), or red (<4.0) score |
+| Roger Ebert | Roger Ebert's RE thumbs-up mark |
 | MAL | MyAnimeList's icon |
 | MDBList | MDBList's icon |
 
 `extras/silo-rating-logos.js` embeds every SVG inside the file and makes zero
 network requests. Only exact source names get logos, so partial marks such as
-"RT Top Critics" and text-only sources like Roger Ebert stay in Silo's native
-text, weight, and hero shadow. Screen readers and copy-paste still see the
-original names, and if Silo changes its markup the plain text shows again. The
-logos are their owners' trademarks, taken from the owners' own sites for
-personal use; the source files are in `extras/logos`.
+"RT Top Critics" and unknown sources stay in Silo's native text, weight, and
+hero shadow. Screen readers and copy-paste still see the original names, and if
+Silo changes its markup the plain text shows again. The logos are their owners'
+trademarks, taken from the owners' own sites for personal use; the source files
+are in `extras/logos`.
 
 Load the file in one of these ways:
 

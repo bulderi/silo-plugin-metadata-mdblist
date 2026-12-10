@@ -287,6 +287,12 @@ function createDom({ readyState = "complete", hasHead = true } = {}) {
   return { document, body, head, makeRatingEntry, runScript, observers };
 }
 
+function assertUntagged(el) {
+  assert.equal(el.getAttribute("data-srl-source"), null);
+  assert.equal(el.getAttribute("data-srl-size"), null);
+  assert.equal(el.getAttribute("data-srl-tier"), null);
+}
+
 test("tags all known rating sources with strict score tiers without mutating React nodes", () => {
   const { document, body, makeRatingEntry, runScript } = createDom();
 
@@ -320,6 +326,8 @@ test("tags all known rating sources with strict score tiers without mutating Rea
     ["MC Users", "3.9", "sm", "metacritic_user", "sm", "low"],
     ["MC Users", "11.0", "md", "metacritic_user", "md", null],
     ["MC Users", "8.2%", "md", "metacritic_user", "md", null],
+    ["Roger Ebert", "3.5", "md", "rogerebert", "md", null],
+    ["Roger Ebert", "4.0", "sm", "rogerebert", "sm", null],
     ["MAL", "8.9", "md", "myanimelist", "md", null],
     ["MDBList", "86", "md", "mdblist", "md", null],
   ];
@@ -330,14 +338,14 @@ test("tags all known rating sources with strict score tiers without mutating Rea
     return entry;
   });
 
-  // Unmatched / text-only / TMDB / prototype-key entries must stay untouched.
+  // Unmatched / unknown / TMDB / prototype-key entries must stay untouched.
   const tmdb = makeRatingEntry("TMDB", "7.6", { isTmdb: true });
-  const ebert = makeRatingEntry("Roger Ebert", "3.5");
+  const unknown = makeRatingEntry("Unknown Critic", "3.5");
   const topCritics = makeRatingEntry("RT Top Critics", "95%");
   const imdbPro = makeRatingEntry("IMDb Pro", "9.0");
   const mcShort = makeRatingEntry("MC", "80");
   const protoKey = makeRatingEntry("toString", "8.0");
-  for (const e of [tmdb, ebert, topCritics, imdbPro, mcShort, protoKey]) {
+  for (const e of [tmdb, unknown, topCritics, imdbPro, mcShort, protoKey]) {
     body.appendChild(e.wrapper);
   }
 
@@ -364,10 +372,8 @@ test("tags all known rating sources with strict score tiers without mutating Rea
     assert.equal(scoreEl.textContent, score);
   });
 
-  for (const untouched of [tmdb, ebert, topCritics, imdbPro, mcShort, protoKey]) {
-    assert.equal(untouched.wrapper.getAttribute("data-srl-source"), null);
-    assert.equal(untouched.wrapper.getAttribute("data-srl-size"), null);
-    assert.equal(untouched.wrapper.getAttribute("data-srl-tier"), null);
+  for (const untouched of [tmdb, unknown, topCritics, imdbPro, mcShort, protoKey]) {
+    assertUntagged(untouched.wrapper);
   }
 });
 
@@ -417,19 +423,15 @@ test("reacts to dynamic mounts and reused React DOM nodes without leaving stale 
   container.children[0].classList.add("text-[0.8125rem]");
   assert.equal(container.getAttribute("data-srl-size"), "md");
 
-  // React reuses the node for a text-only source: Letterboxd -> Roger Ebert.
-  markTextNode.data = "Roger Ebert";
-  assert.equal(container.getAttribute("data-srl-source"), null);
-  assert.equal(container.getAttribute("data-srl-size"), null);
-  assert.equal(container.getAttribute("data-srl-tier"), null);
+  // React reuses the node for an unmatched partial name: Letterboxd -> RT Top Critics.
+  markTextNode.data = "RT Top Critics";
+  assertUntagged(container);
 
   // Re-tag, then remove tabular-nums from score span: must clear all attributes.
   markTextNode.data = "IMDb";
   assert.equal(container.getAttribute("data-srl-source"), "imdb");
   container.children[1].classList.remove("tabular-nums");
-  assert.equal(container.getAttribute("data-srl-source"), null);
-  assert.equal(container.getAttribute("data-srl-size"), null);
-  assert.equal(container.getAttribute("data-srl-tier"), null);
+  assertUntagged(container);
 
   // Restore tabular-nums, then swap mark <span> for TMDB <img>: must clear all attributes.
   container.children[1].classList.add("tabular-nums");
@@ -439,17 +441,13 @@ test("reacts to dynamic mounts and reused React DOM nodes without leaving stale 
   tmdbImg.setAttribute("alt", "TMDB");
   container.insertBefore(tmdbImg, oldMark);
   container.removeChild(oldMark);
-  assert.equal(container.getAttribute("data-srl-source"), null);
-  assert.equal(container.getAttribute("data-srl-size"), null);
-  assert.equal(container.getAttribute("data-srl-tier"), null);
+  assertUntagged(container);
 
   // Re-create a tagged entry, then strip whitespace-nowrap from wrapper: must clear all attributes.
   const entry2 = body.appendChild(makeRatingEntry("MAL", "8.8").wrapper);
   assert.equal(entry2.getAttribute("data-srl-source"), "myanimelist");
   entry2.classList.remove("whitespace-nowrap");
-  assert.equal(entry2.getAttribute("data-srl-source"), null);
-  assert.equal(entry2.getAttribute("data-srl-size"), null);
-  assert.equal(entry2.getAttribute("data-srl-tier"), null);
+  assertUntagged(entry2);
 });
 
 test("supports document-start userscript loading before head or body exists", () => {

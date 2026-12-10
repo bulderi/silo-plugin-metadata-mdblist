@@ -8,7 +8,8 @@ with embedded SVG data URIs and CSS rules:
      data-srl-tier attributes on matched entries.
   2. Injects a stylesheet drawing the official SVG logos from embedded
      data:image/svg+xml URIs and Metacritic's official score colors, while
-     leaving non-logo sources untouched in Silo's native typography.
+     leaving unknown sources and partial names untouched in Silo's native
+     typography.
 
 Display names, scales, and percent flags for declared Rating Sources come
 directly from manifest.json so renaming, rescaling, adding, or removing a
@@ -27,6 +28,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 EXTRAS = Path(__file__).resolve().parent
@@ -46,13 +48,38 @@ ET.register_namespace("xlink", XLINK_NS)
 # Built-in marks Silo names itself without a manifest declaration (TMDB already
 # renders its own <img> logo in Silo).
 BUILTIN_MARKS: dict[str, str] = {"imdb": "IMDb"}
-# Declared rating_sources in manifest.json that intentionally keep plain text.
-TEXT_ONLY_SOURCES: frozenset[str] = frozenset({"rogerebert"})
 
 # Wordmarks match TMDB's height (h-2.5 = 0.625rem, h-2 = 0.5rem).
 # Compact icons draw slightly taller so they match wordmarks visually.
 WORDMARK_HEIGHTS = ("0.625rem", "0.5rem")
 ICON_HEIGHTS = ("0.875rem", "0.6875rem")
+
+
+class TierScheme(Enum):
+    RT = "rt"
+    METACRITIC = "mc"
+
+
+class Tier(Enum):
+    FRESH = "fresh"
+    ROTTEN = "rotten"
+    HIGH = "high"
+    MID = "mid"
+    LOW = "low"
+
+
+@dataclass(frozen=True)
+class TierRule:
+    percent: bool
+    max_value: int | float
+    tiers: tuple[tuple[int | float, Tier], ...]
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "percent": self.percent,
+            "max": self.max_value,
+            "tiers": [[threshold, tier.value] for threshold, tier in self.tiers],
+        }
 
 
 @dataclass(frozen=True)
@@ -79,10 +106,12 @@ class SourceSpec:
     logo: str
     wordmark: bool = False
     label_prefix: str | None = None
-    label_only_without_tier: bool = False
-    tier_kind: str | None = None  # "rt" (percent, 60%) or "mc" (non-percent, 61%/40%)
-    tier_logos: tuple[tuple[str, str], ...] = ()
-    colored_score: bool = False
+    tier_scheme: TierScheme | None = None
+    tier_logos: tuple[tuple[Tier, str], ...] = ()
+
+    @property
+    def colors_score(self) -> bool:
+        return self.tier_scheme is TierScheme.METACRITIC
 
 
 def _local_tag(tag: str) -> str:
@@ -111,21 +140,22 @@ def _transform_letterboxd(root: ET.Element, _asset: LogoAsset) -> None:
                 parent.remove(child)
 
 
-def _transform_metacritic_circle(root: ET.Element, asset: LogoAsset) -> None:
-    """Keep only the 3 circular icon paths inside 0 0 40 40; drop the wordmark path."""
+def _metacritic_icon_paths(root: ET.Element, asset: LogoAsset) -> list[ET.Element]:
     paths = [c for c in list(root) if _local_tag(c.tag) == "path"]
     if len(paths) < 3:
         raise ValueError(f"{asset.filename}: expected at least 3 icon paths, found {len(paths)}")
-    for extra in paths[3:]:
+    return paths
+
+
+def _transform_metacritic_circle(root: ET.Element, asset: LogoAsset) -> None:
+    """Keep only the 3 circular icon paths inside 0 0 40 40; drop the wordmark path."""
+    for extra in _metacritic_icon_paths(root, asset)[3:]:
         root.remove(extra)
 
 
 def _transform_metacritic_square(root: ET.Element, asset: LogoAsset) -> None:
     """Frame Metacritic's official tilted M in a rounded square for critic Metascores."""
-    paths = [c for c in list(root) if _local_tag(c.tag) == "path"]
-    if len(paths) < 3:
-        raise ValueError(f"{asset.filename}: expected at least 3 icon paths, found {len(paths)}")
-    m_path = paths[1]
+    m_path = _metacritic_icon_paths(root, asset)[1]
     for child in list(root):
         if child is not m_path:
             root.remove(child)
@@ -143,6 +173,21 @@ def _transform_metacritic_square(root: ET.Element, asset: LogoAsset) -> None:
         },
     )
     root.insert(0, frame)
+
+
+def _transform_rogerebert(root: ET.Element, asset: LogoAsset) -> None:
+    """Drop <title>/<desc> and lighten the black RE monogram for Silo's dark surfaces."""
+    recolored = False
+    for parent in root.iter():
+        for child in list(parent):
+            tag = _local_tag(child.tag)
+            if tag in ("title", "desc"):
+                parent.remove(child)
+            elif tag == "path" and (child.get("fill") or "").lower() in ("#000", "#000000"):
+                child.set("fill", "#f8f6f1")
+                recolored = True
+    if not recolored:
+        raise ValueError(f"{asset.filename}: expected a black monogram path to recolor")
 
 
 def _transform_mdblist(root: ET.Element, asset: LogoAsset) -> None:
@@ -169,45 +214,44 @@ LOGO_ASSETS: dict[str, LogoAsset] = {
     "rt_popcorn_rotten": LogoAsset("rt-popcornmeter-negative.svg", (0.0, 0.0, 74.0, 80.0)),
     "metacritic_square": LogoAsset("metacritic-logo.svg", (0.0, 0.0, 40.0, 40.0), _transform_metacritic_square),
     "metacritic_circle": LogoAsset("metacritic-logo.svg", (0.0, 0.0, 40.0, 40.0), _transform_metacritic_circle),
+    "rogerebert": LogoAsset("rogerebert-logo.svg", (0.0, 0.0, 528.68, 484.67), _transform_rogerebert),
     "myanimelist": LogoAsset("myanimelist-favicon.svg", (0.0, 0.0, 192.0, 192.0)),
     "mdblist": LogoAsset("mdblist-safari-pinned-tab.svg", (0.0, 0.0, 512.0, 512.0), _transform_mdblist),
 }
 
 # Single source-of-truth table wiring each handled Rating Source ID to its SVG,
-# label suffix behavior, score-tier rules, and optional score badge styling.
+# label suffix behavior, and score-tier scheme.
 SOURCE_SPECS: dict[str, SourceSpec] = {
     "imdb": SourceSpec(logo="imdb", wordmark=True),
     "letterboxd": SourceSpec(logo="letterboxd", wordmark=True),
     "rt_critic": SourceSpec(
         logo="rt_brand",
-        tier_kind="rt",
-        tier_logos=(("fresh", "rt_fresh"), ("rotten", "rt_rotten")),
+        tier_scheme=TierScheme.RT,
+        tier_logos=((Tier.FRESH, "rt_fresh"), (Tier.ROTTEN, "rt_rotten")),
     ),
     "rt_audience": SourceSpec(
         logo="rt_brand",
         label_prefix="RT",
-        label_only_without_tier=True,
-        tier_kind="rt",
-        tier_logos=(("fresh", "rt_popcorn_fresh"), ("rotten", "rt_popcorn_rotten")),
+        tier_scheme=TierScheme.RT,
+        tier_logos=((Tier.FRESH, "rt_popcorn_fresh"), (Tier.ROTTEN, "rt_popcorn_rotten")),
     ),
     "metacritic": SourceSpec(
         logo="metacritic_square",
-        tier_kind="mc",
-        colored_score=True,
+        tier_scheme=TierScheme.METACRITIC,
     ),
     "metacritic_user": SourceSpec(
         logo="metacritic_circle",
-        tier_kind="mc",
-        colored_score=True,
+        tier_scheme=TierScheme.METACRITIC,
     ),
+    "rogerebert": SourceSpec(logo="rogerebert"),
     "myanimelist": SourceSpec(logo="myanimelist"),
     "mdblist": SourceSpec(logo="mdblist"),
 }
 
-MC_TIER_COLORS: tuple[tuple[str, str], ...] = (
-    ("high", "#00CE7A"),
-    ("mid", "#FFBD3F"),
-    ("low", "#FF6874"),
+MC_TIER_COLORS: tuple[tuple[Tier, str], ...] = (
+    (Tier.HIGH, "#00CE7A"),
+    (Tier.MID, "#FFBD3F"),
+    (Tier.LOW, "#FF6874"),
 )
 
 _SVG_SAFE_CHARS = " !'()*+,-./:;=?@[]^_`~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
@@ -244,29 +288,29 @@ def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, ManifestSour
     raise ValueError(f"{manifest_path}: no metadata_provider.v1 capability found")
 
 
-def _build_tier_rule(manifest_path: Path, src: ManifestSource, tier_kind: str) -> dict[str, object]:
-    if tier_kind == "rt":
+def _build_tier_rule(manifest_path: Path, src: ManifestSource, scheme: TierScheme) -> TierRule:
+    if scheme is TierScheme.RT:
         if not src.percent or src.scale != 100:
             raise ValueError(
                 f"{manifest_path}: rating_sources[{src.id!r}] must use percent=true and scale=100"
             )
-        return {"percent": True, "max": 100, "tiers": [[60, "fresh"], [0, "rotten"]]}
-    if tier_kind == "mc":
+        return TierRule(percent=True, max_value=100, tiers=((60, Tier.FRESH), (0, Tier.ROTTEN)))
+    if scheme is TierScheme.METACRITIC:
         if src.percent:
             raise ValueError(
                 f"{manifest_path}: rating_sources[{src.id!r}] must not use percent=true"
             )
         max_val = int(src.scale) if src.scale == int(src.scale) else src.scale
-        return {
-            "percent": False,
-            "max": max_val,
-            "tiers": [
-                [round(src.scale * 0.61, 4), "high"],
-                [round(src.scale * 0.40, 4), "mid"],
-                [0, "low"],
-            ],
-        }
-    raise ValueError(f"unknown tier_kind {tier_kind!r} for {src.id!r}")
+        return TierRule(
+            percent=False,
+            max_value=max_val,
+            tiers=(
+                (round(src.scale * 0.61, 4), Tier.HIGH),
+                (round(src.scale * 0.40, 4), Tier.MID),
+                (0, Tier.LOW),
+            ),
+        )
+    raise ValueError(f"unknown tier scheme {scheme!r} for {src.id!r}")
 
 
 def resolve_marks(
@@ -274,19 +318,19 @@ def resolve_marks(
 ) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, object]]]:
     """Return (mark_name -> source_id, labelled_source_id -> suffix_text, source_id -> tier_rule).
 
-    Validates that every declared Rating Source in manifest.json is explicitly
-    handled (in SOURCE_SPECS or TEXT_ONLY_SOURCES), no stale mappings or
-    duplicate display names exist, labelled sources keep their brand prefix,
-    and tiered sources declare valid scales and percent flags.
+    Validates that every declared Rating Source in manifest.json has a logo in
+    SOURCE_SPECS, no stale mappings or duplicate display names exist, labelled
+    sources keep their brand prefix, and tiered sources declare valid scales
+    and percent flags.
     """
     declared = _load_manifest_rating_sources(manifest_path)
 
-    expected_declared = (set(SOURCE_SPECS) - set(BUILTIN_MARKS)) | TEXT_ONLY_SOURCES
+    expected_declared = set(SOURCE_SPECS) - set(BUILTIN_MARKS)
     unknown = sorted(set(declared) - expected_declared)
     if unknown:
         raise ValueError(
             f"{manifest_path}: rating_sources declares unmapped IDs {unknown}; "
-            "add each to SOURCE_SPECS or TEXT_ONLY_SOURCES"
+            "add each to SOURCE_SPECS"
         )
     missing = sorted(expected_declared - set(declared))
     if missing:
@@ -311,9 +355,6 @@ def resolve_marks(
             )
         seen_names[src.name] = source_id
 
-        if source_id in TEXT_ONLY_SOURCES:
-            continue
-
         spec = SOURCE_SPECS[source_id]
         marks[src.name] = source_id
 
@@ -331,8 +372,8 @@ def resolve_marks(
                 )
             suffixes[source_id] = suffix
 
-        if spec.tier_kind is not None:
-            tier_rules[source_id] = _build_tier_rule(manifest_path, src, spec.tier_kind)
+        if spec.tier_scheme is not None:
+            tier_rules[source_id] = _build_tier_rule(manifest_path, src, spec.tier_scheme).to_json()
 
     return marks, suffixes, tier_rules
 
@@ -389,12 +430,11 @@ def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
     icon_md, icon_sm = ICON_HEIGHTS
 
     wordmark_ids = [sid for sid, spec in SOURCE_SPECS.items() if spec.wordmark]
-    labelled_specs = [(sid, spec) for sid, spec in SOURCE_SPECS.items() if spec.label_prefix is not None]
-    colored_score_specs = [sid for sid, spec in SOURCE_SPECS.items() if spec.colored_score]
+    labelled_ids = [sid for sid, spec in SOURCE_SPECS.items() if spec.label_prefix is not None]
+    colored_score_ids = [sid for sid, spec in SOURCE_SPECS.items() if spec.colors_score]
 
-    def _label_sel(sid: str, spec: SourceSpec, size_attr: str = "") -> str:
-        tier_guard = ":not([data-srl-tier])" if spec.label_only_without_tier else ""
-        return f'[data-srl-source="{sid}"]{size_attr}{tier_guard} > span:first-child::after'
+    def _label_sel(sid: str, size_attr: str = "") -> str:
+        return f'[data-srl-source="{sid}"]{size_attr}:not([data-srl-tier]) > span:first-child::after'
 
     blocks: list[str] = [
         f"""[data-srl-source] > span:first-child {{
@@ -422,17 +462,17 @@ def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
 }""",
     ]
 
-    if labelled_specs:
+    if labelled_ids:
         blocks.append(
-            ",\n".join(_label_sel(sid, spec) for sid, spec in labelled_specs)
+            ",\n".join(_label_sel(sid) for sid in labelled_ids)
             + " {\n  margin-inline-start: 0.25rem;\n  font-size: 0.8125rem;\n  line-height: 1;\n  letter-spacing: -0.025em;\n}"
         )
         blocks.append(
-            ",\n".join(_label_sel(sid, spec, '[data-srl-size="sm"]') for sid, spec in labelled_specs)
+            ",\n".join(_label_sel(sid, '[data-srl-size="sm"]') for sid in labelled_ids)
             + " {\n  font-size: 0.75rem;\n}"
         )
 
-    # Group base logo rules by asset key so shared assets (e.g. rt_brand, metacritic) embed once.
+    # Group base logo rules by asset key so shared assets (e.g. rt_brand) embed once.
     by_logo: dict[str, list[str]] = {}
     for sid, spec in SOURCE_SPECS.items():
         by_logo.setdefault(spec.logo, []).append(sid)
@@ -446,24 +486,24 @@ def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
     for sid, spec in SOURCE_SPECS.items():
         for tier, logo_key in spec.tier_logos:
             blocks.append(
-                f'[data-srl-source="{sid}"][data-srl-tier="{tier}"] > span:first-child {{\n'
+                f'[data-srl-source="{sid}"][data-srl-tier="{tier.value}"] > span:first-child {{\n'
                 f'  --srl-ar: {ratios[logo_key]};\n'
                 f'  --srl-img: url("{uris[logo_key]}");\n}}'
             )
 
-    for sid, spec in labelled_specs:
+    for sid in labelled_ids:
         lit = _css_string_literal(suffixes[sid])
         blocks.append(
-            f"{_label_sel(sid, spec)} {{\n  content: {lit};\n  content: {lit} / \"\";\n}}"
+            f"{_label_sel(sid)} {{\n  content: {lit};\n  content: {lit} / \"\";\n}}"
         )
 
-    if colored_score_specs:
+    if colored_score_ids:
         blocks.append(
-            ",\n".join(f'[data-srl-source="{sid}"][data-srl-tier] > span:last-child' for sid in colored_score_specs)
+            ",\n".join(f'[data-srl-source="{sid}"][data-srl-tier] > span:last-child' for sid in colored_score_ids)
             + " {\n  color: var(--srl-mc-color);\n}"
         )
         for tier, color in MC_TIER_COLORS:
-            blocks.append(f'[data-srl-tier="{tier}"] > span:last-child {{\n  --srl-mc-color: {color};\n}}')
+            blocks.append(f'[data-srl-tier="{tier.value}"] > span:last-child {{\n  --srl-mc-color: {color};\n}}')
 
     return "\n".join(blocks)
 
@@ -512,7 +552,7 @@ def build_js(
  * Rating logos for the Silo web app: IMDb, Letterboxd, Rotten Tomatoes
  * (Tomatometer fresh/rotten and Popcornmeter upright/spilled), Metacritic
  * (square critic icon, circular user icon, and official score colors),
- * MyAnimeList and MDBList.
+ * Roger Ebert, MyAnimeList, and MDBList.
  * Generated by extras/build.py from extras/runtime.js; edit those files, not this one.
  *
  * Offline and self-contained: this script embeds every SVG as a
@@ -530,8 +570,8 @@ def build_js(
  *   reuses a node for another source, score, or size.
  * - Injects a <style> tag drawing each SVG on ::before while keeping the
  *   original text node intact for React, screen readers, and copy-paste.
- * - Leaves non-logo sources (such as Roger Ebert) and partial names (such as
- *   "RT Top Critics") untouched in Silo's native typography.
+ * - Leaves unknown sources and partial names (such as "RT Top Critics")
+ *   untouched in Silo's native typography.
  */
 """
     return header + body
