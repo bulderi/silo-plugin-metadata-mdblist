@@ -177,6 +177,13 @@ class RatingLogoBuilderTest(unittest.TestCase):
             self.assertIsNone(root.get("width"))
             self.assertIsNone(root.get("height"))
 
+        # Letterboxd renders its three dots on a transparent background with mask rects intact.
+        lb_match = re.search(r'\[data-srl-source="letterboxd"\][^\{]*\{[^\}]*url\("data:image/svg\+xml,([^"]+)"\)', css)
+        self.assertIsNotNone(lb_match)
+        lb_svg = urllib.parse.unquote(lb_match.group(1))
+        self.assertNotIn("#202830", lb_svg)
+        self.assertIn("129.847328", lb_svg)
+
         # Embedded CSS/SVG data lives below runtime logic so the JS stays readable at the top.
         self.assertLess(js_text.index("function start()"), js_text.index("function embeddedCss()"))
 

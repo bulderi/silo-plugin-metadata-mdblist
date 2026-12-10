@@ -102,33 +102,13 @@ def _transform_imdb(root: ET.Element, _asset: LogoAsset) -> None:
             root.remove(child)
 
 
-def _transform_letterboxd(root: ET.Element, asset: LogoAsset) -> None:
-    """Clip the dark backdrop circle to a rounded stadium around the three dots."""
-    defs = next((c for c in root if _local_tag(c.tag) == "defs"), None)
-    if defs is None:
-        defs = ET.Element(f"{{{SVG_NS}}}defs")
-        root.insert(0, defs)
-    clip = ET.SubElement(defs, f"{{{SVG_NS}}}clipPath", {"id": "srl-lb-pill"})
-    x, y, w, h = asset.viewbox
-    r = h / 2
-    ET.SubElement(
-        clip,
-        f"{{{SVG_NS}}}rect",
-        {
-            "x": _fmt_num(x),
-            "y": _fmt_num(y),
-            "width": _fmt_num(w),
-            "height": _fmt_num(h),
-            "rx": _fmt_num(r),
-            "ry": _fmt_num(r),
-        },
-    )
-    for child in list(root):
-        tag = _local_tag(child.tag)
-        if tag in ("title", "desc"):
-            root.remove(child)
-        elif tag == "g":
-            child.set("clip-path", "url(#srl-lb-pill)")
+def _transform_letterboxd(root: ET.Element, _asset: LogoAsset) -> None:
+    """Keep only Letterboxd's three overlapping dots on a transparent background."""
+    for parent in root.iter():
+        for child in list(parent):
+            tag = _local_tag(child.tag)
+            if tag in ("title", "desc") or (tag == "circle" and child.get("id") == "Circle"):
+                parent.remove(child)
 
 
 def _transform_metacritic_circle(root: ET.Element, asset: LogoAsset) -> None:
