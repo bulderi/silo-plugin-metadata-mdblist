@@ -6,15 +6,23 @@ plus colour (COLRv0) logo glyphs that replace rating source names, such as
 own letters, so the CSS can give the font to every rating mark without knowing
 its source.
 
+Display names for declared Rating Sources are read directly from manifest.json
+so renaming or adding a source there cannot silently drift from the ligature
+rules.
+
 Requires fontTools and brotli (Debian: python3-fonttools python3-brotli).
-Run from anywhere: python3 extras/font/build.py
+Run from anywhere: python3 extras/font/build.py [--check]
 
 PlusJakartaSans-Medium-latin.woff2 is @fontsource/plus-jakarta-sans 5.2.5,
 files/plus-jakarta-sans-latin-500-normal.woff2, under the OFL in OFL.txt.
 """
+import argparse
 import base64
 import io
+import json
 import math
+import re
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -30,9 +38,11 @@ from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables import otTables
 
 EXTRAS = Path(__file__).resolve().parent.parent
-SOURCE = EXTRAS / "font" / "PlusJakartaSans-Medium-latin.woff2"
-LOGOS = EXTRAS / "logos"
-OUTPUT = EXTRAS / "silo-rating-logos.css"
+REPO_ROOT = EXTRAS.parent
+DEFAULT_MANIFEST = REPO_ROOT / "manifest.json"
+DEFAULT_SOURCE_FONT = EXTRAS / "font" / "PlusJakartaSans-Medium-latin.woff2"
+DEFAULT_LOGOS_DIR = EXTRAS / "logos"
+DEFAULT_OUTPUT_CSS = EXTRAS / "silo-rating-logos.css"
 
 # Source names are ASCII; anything else falls back to Silo's copy of the face.
 UNICODES = range(0x20, 0x7F)
@@ -45,8 +55,27 @@ ICON_HEIGHTS = {"": 14 / 13, ".sm": 11 / 12}
 ICON_MAX_ASPECT = 1.5
 # Mark and score sizes in px: 13 and 15 on title pages, 12 and 14 for small ratings.
 SIZES = {"": (13, 15), ".sm": (12, 14)}
-# Names drawn as a logo and the rest of the name: name -> (the part the logo replaces, logo).
-LABELLED = {"RT Audience": ("RT", "rt"), "MC Users": ("MC", "metacritic")}
+
+# Built-in marks Silo names itself without a manifest declaration (TMDB already
+# gets its own logo from Silo).
+BUILTIN_MARKS = {"imdb": "IMDb"}
+# Declared rating_sources in manifest.json that intentionally keep plain text.
+TEXT_ONLY_SOURCES = frozenset({"rogerebert"})
+# Rating Source ID -> logo glyph key for marks replaced whole by a logo.
+DIRECT_LOGO_SOURCES = {
+    "imdb": "imdb",
+    "letterboxd": "letterboxd",
+    "rt_critic": "rt",
+    "metacritic": "metacritic",
+    "myanimelist": "mal",
+    "mdblist": "mdblist",
+}
+# Rating Source ID -> (prefix replaced by logo, logo glyph key) for marks drawn
+# as a logo followed by the rest of the name from manifest.json.
+LABELLED_SOURCES = {
+    "rt_audience": ("RT", "rt"),
+    "metacritic_user": ("MC", "metacritic"),
+}
 
 # Letterboxd's decal (extras/logos/letterboxd-decal-dots-pos-rgb.svg), dots group coordinates.
 LB_HEIGHT = 140
@@ -55,6 +84,8 @@ LB_CY = LB_R = 69.9732824
 LB_RX = 70.0786517
 # MDBList's mark is a potrace path in a y-up group scaled by 10; this undoes the group's transform.
 MDBLIST_GROUP = (0.1, 0, 0, -0.1, 0, 512)
+
+FONT_DATA_PATTERN = re.compile(r'url\("data:font/woff2;base64,([A-Za-z0-9+/=]+)"\)')
 
 CSS = """/*
  * Rating logos for the Silo web app: IMDb, Letterboxd, Rotten Tomatoes
@@ -122,7 +153,72 @@ span.whitespace-nowrap:has(> span.tabular-nums) > span.tracking-tight.text-xs:fi
 """
 
 
-def arc(pen, cx, cy, rx, ry, a0, a1, segments):
+def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, str]:
+    """Read declared rating_sources {id: name} from manifest.json."""
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    for capability in manifest.get("capabilities", []):
+        if capability.get("type") != "metadata_provider.v1":
+            continue
+        raw_sources = capability.get("metadata", {}).get("rating_sources")
+        if not isinstance(raw_sources, list) or not raw_sources:
+            raise ValueError(f"{manifest_path}: capability has no rating_sources")
+        declared: dict[str, str] = {}
+        for entry in raw_sources:
+            source_id = entry.get("id")
+            name = entry.get("name")
+            if not source_id or not name:
+                raise ValueError(f"{manifest_path}: rating_sources entry missing id or name: {entry!r}")
+            if source_id in declared:
+                raise ValueError(f"{manifest_path}: duplicate rating_sources id {source_id!r}")
+            declared[source_id] = name
+        return declared
+    raise ValueError(f"{manifest_path}: no metadata_provider.v1 capability found")
+
+
+def resolve_marks(manifest_path: Path = DEFAULT_MANIFEST) -> dict[str, tuple[str, str]]:
+    """Map every rendered mark name to (part replaced by logo, logo key).
+
+    Validates that every declared Rating Source in manifest.json is explicitly
+    handled (direct logo, labelled logo whose display name starts with its
+    prefix, or TEXT_ONLY_SOURCES) and that no stale mappings remain.
+    """
+    declared = _load_manifest_rating_sources(manifest_path)
+
+    expected_declared = (set(DIRECT_LOGO_SOURCES) - set(BUILTIN_MARKS)) | set(LABELLED_SOURCES) | set(TEXT_ONLY_SOURCES)
+    unknown = sorted(set(declared) - expected_declared)
+    if unknown:
+        raise ValueError(
+            f"{manifest_path}: rating_sources declares unmapped IDs {unknown}; "
+            "add each to DIRECT_LOGO_SOURCES, LABELLED_SOURCES, or TEXT_ONLY_SOURCES"
+        )
+    missing = sorted(expected_declared - set(declared))
+    if missing:
+        raise ValueError(
+            f"{manifest_path}: build.py maps rating_sources IDs absent from manifest: {missing}"
+        )
+
+    marks: dict[str, tuple[str, str]] = {}
+    for source_id, mark_name in BUILTIN_MARKS.items():
+        marks[mark_name] = (mark_name, DIRECT_LOGO_SOURCES[source_id])
+
+    for source_id, mark_name in declared.items():
+        if source_id in TEXT_ONLY_SOURCES:
+            continue
+        if source_id in DIRECT_LOGO_SOURCES:
+            marks[mark_name] = (mark_name, DIRECT_LOGO_SOURCES[source_id])
+            continue
+        prefix, logo_key = LABELLED_SOURCES[source_id]
+        if not mark_name.startswith(prefix) or len(mark_name) <= len(prefix):
+            raise ValueError(
+                f"{manifest_path}: rating_sources[{source_id!r}] has name {mark_name!r}, "
+                f"expected it to start with logo prefix {prefix!r} followed by a suffix"
+            )
+        marks[mark_name] = (prefix, logo_key)
+
+    return marks
+
+
+def _arc(pen, cx, cy, rx, ry, a0, a1, segments):
     """Append an elliptical arc from angle a0 to a1 as cubic Béziers."""
     step = (a1 - a0) / segments
     k = 4 / 3 * math.tan(step / 4)
@@ -135,7 +231,7 @@ def arc(pen, cx, cy, rx, ry, a0, a1, segments):
         pen.curveTo(c1, c2, p3)
 
 
-def dot(pen, cx, keep_left_of=None, keep_right_of=None):
+def _dot(pen, cx, keep_left_of=None, keep_right_of=None):
     """A Letterboxd dot, cut by a vertical line where the SVG masks it."""
     if keep_left_of is not None:
         t = math.acos((keep_left_of - cx) / LB_RX)
@@ -146,22 +242,22 @@ def dot(pen, cx, keep_left_of=None, keep_right_of=None):
     else:
         start, end = 0, 2 * math.pi
     pen.moveTo((cx + LB_RX * math.cos(start), LB_CY + LB_R * math.sin(start)))
-    arc(pen, cx, LB_CY, LB_RX, LB_R, start, end, 8)
+    _arc(pen, cx, LB_CY, LB_RX, LB_R, start, end, 8)
     pen.closePath()
 
 
-def band(pen):
+def _band(pen):
     """The decal's dark circle, cropped to a stadium around the dots."""
     r = LB_HEIGHT / 2
     pen.moveTo((r, 0))
     pen.lineTo((LB_WIDTH - r, 0))
-    arc(pen, LB_WIDTH - r, r, r, r, -math.pi / 2, math.pi / 2, 4)
+    _arc(pen, LB_WIDTH - r, r, r, r, -math.pi / 2, math.pi / 2, 4)
     pen.lineTo((r, LB_HEIGHT))
-    arc(pen, r, r, r, r, math.pi / 2, 3 * math.pi / 2, 4)
+    _arc(pen, r, r, r, r, math.pi / 2, 3 * math.pi / 2, 4)
     pen.closePath()
 
 
-def svg_shapes(filename):
+def _svg_shapes(logos_dir: Path, filename: str):
     """The path data of each drawn path, polygon and rect in an extras/logos file, in order.
 
     Shapes inside defs, masks and clip paths are left out. Transforms are not applied: callers
@@ -183,18 +279,20 @@ def svg_shapes(filename):
             rx = min(float(element.get("rx") or element.get("ry") or 0), w / 2)
             ry = min(float(element.get("ry") or element.get("rx") or 0), h / 2)
             corner = f"a{rx},{ry} 0 0 1"
-            shapes.append(f"M{x + rx},{y}h{w - 2 * rx}{corner} {rx},{ry}"
-                          f"v{h - 2 * ry}{corner} {-rx},{ry}"
-                          f"h{2 * rx - w}{corner} {-rx},{-ry}"
-                          f"v{2 * ry - h}{corner} {rx},{-ry}Z")
+            shapes.append(
+                f"M{x + rx},{y}h{w - 2 * rx}{corner} {rx},{ry}"
+                f"v{h - 2 * ry}{corner} {-rx},{ry}"
+                f"h{2 * rx - w}{corner} {-rx},{-ry}"
+                f"v{2 * ry - h}{corner} {rx},{-ry}Z"
+            )
         for child in element:
             visit(child)
 
-    visit(ET.parse(LOGOS / filename).getroot())
+    visit(ET.parse(Path(logos_dir) / filename).getroot())
     return shapes
 
 
-def subpaths(d, pen, keep):
+def _subpaths(d, pen, keep):
     """Draw the subpaths of path data d whose index is in keep."""
     recording = RecordingPen()
     parse_path(d, recording)
@@ -206,55 +304,55 @@ def subpaths(d, pen, keep):
             index += 1
 
 
-def logos():
-    """Each logo: its ligature word, SVG box (x, y, w, h), colour layers, and fallback layers.
+def _logo_specs(logos_dir: Path):
+    """Each logo: its SVG box (x, y, w, h), colour layers, and fallback layers.
 
     The fallback layers make the plain glyph that renderers without COLR draw in the text
     colour, so they leave out backgrounds and fills that would merge the logo into a blob.
     """
-    imdb = svg_shapes("IMDb_PrimaryLogo_Gold.svg")[0]
+    imdb = _svg_shapes(logos_dir, "IMDb_PrimaryLogo_Gold.svg")[0]
     blue_x = 248.152672  # the Blue group's translate; its mask starts there
-    lb_overlaps = svg_shapes("letterboxd-decal-dots-pos-rgb.svg")
-    rt = svg_shapes("rt-tomato-logo.svg")
-    metacritic = svg_shapes("metacritic-logo.svg")
-    mal = svg_shapes("myanimelist-favicon.svg")
-    mdblist = svg_shapes("mdblist-safari-pinned-tab.svg")[0]
+    lb_overlaps = _svg_shapes(logos_dir, "letterboxd-decal-dots-pos-rgb.svg")
+    rt = _svg_shapes(logos_dir, "rt-tomato-logo.svg")
+    metacritic = _svg_shapes(logos_dir, "metacritic-logo.svg")
+    mal = _svg_shapes(logos_dir, "myanimelist-favicon.svg")
+    mdblist = _svg_shapes(logos_dir, "mdblist-safari-pinned-tab.svg")[0]
     return {
-        "imdb": ("IMDb", (130.5, 122.5, 640.5, 259), [
+        "imdb": ((130.5, 122.5, 640.5, 259), [
             ((0xF5, 0xC5, 0x18), lambda p: parse_path(imdb, p)),
         ], [0]),
-        "letterboxd": ("Letterboxd", (0, 0, LB_WIDTH, LB_HEIGHT), [
-            ((0x20, 0x28, 0x30), band),
-            ((0x00, 0xE0, 0x54), lambda p: dot(p, 189)),
-            ((0x40, 0xBC, 0xF4), lambda p: dot(p, blue_x + 59.7686766, keep_right_of=blue_x)),
-            ((0xFF, 0x80, 0x00), lambda p: dot(p, LB_RX, keep_left_of=129.847328)),
+        "letterboxd": ((0, 0, LB_WIDTH, LB_HEIGHT), [
+            ((0x20, 0x28, 0x30), _band),
+            ((0x00, 0xE0, 0x54), lambda p: _dot(p, 189)),
+            ((0x40, 0xBC, 0xF4), lambda p: _dot(p, blue_x + 59.7686766, keep_right_of=blue_x)),
+            ((0xFF, 0x80, 0x00), lambda p: _dot(p, LB_RX, keep_left_of=129.847328)),
             ((0xFF, 0xFF, 0xFF), lambda p: parse_path(lb_overlaps[0], p)),
             ((0xFF, 0xFF, 0xFF), lambda p: parse_path(lb_overlaps[1], p)),
         ], [1, 2, 3]),
         # The red tomato has the letters cut out; the white layer fills them.
-        "rt": ("RT", (0, 0, 32, 32), [
+        "rt": ((0, 0, 32, 32), [
             ((0xFF, 0xFF, 0xFF), lambda p: parse_path(rt[0], p)),
             ((0xFA, 0x32, 0x0A), lambda p: parse_path(rt[1], p)),
             ((0xFA, 0x32, 0x0A), lambda p: parse_path(rt[2], p)),
         ], [1, 2]),
         # The icon of Metacritic's logo; shape 3 is the wordmark beside it.
-        "metacritic": ("Metacritic", (0, 0, 40, 40), [
+        "metacritic": ((0, 0, 40, 40), [
             ((0x00, 0x00, 0x00), lambda p: parse_path(metacritic[0], p)),
             ((0xF2, 0xF2, 0xF2), lambda p: parse_path(metacritic[1], p)),
             ((0xFF, 0xBD, 0x3F), lambda p: parse_path(metacritic[2], p)),
         ], [1, 2]),
-        "mal": ("MAL", (0, 0, 192, 192), [
+        "mal": ((0, 0, 192, 192), [
             ((0x2F, 0x52, 0xA2), lambda p: parse_path(mal[0], p)),
         ] + [((0xFF, 0xFF, 0xFF), lambda p, d=d: parse_path(d, p)) for d in mal[1:4]], [1, 2, 3]),
         # One path: the square, then the M's two halves cut out of it. Blue from the site's PNG logo.
-        "mdblist": ("MDBList", (0.5, 0.4, 511, 511.1), [
+        "mdblist": ((0.5, 0.4, 511, 511.1), [
             ((0x42, 0x84, 0xCA), lambda p: parse_path(mdblist, TransformPen(p, MDBLIST_GROUP))),
-            ((0xFF, 0xFF, 0xFF), lambda p: subpaths(mdblist, TransformPen(p, MDBLIST_GROUP), (1, 2))),
+            ((0xFF, 0xFF, 0xFF), lambda p: _subpaths(mdblist, TransformPen(p, MDBLIST_GROUP), (1, 2))),
         ], [0]),
     }
 
 
-def draw_glyph(draws, box, height_em, upem, centre_y):
+def _draw_glyph(draws, box, height_em, upem, centre_y):
     """Draw SVG shapes into a glyph height_em tall, centred on centre_y."""
     x, y, w, h = box
     scale = height_em * upem / h
@@ -267,7 +365,7 @@ def draw_glyph(draws, box, height_em, upem, centre_y):
     return pen.glyph(), round(w * scale)
 
 
-def add_gsub_features(font, fea):
+def _add_gsub_features(font, fea):
     """Add fea's lookups and features to the font's GSUB, keeping Jakarta's own."""
     scratch = TTFont()
     scratch.setGlyphOrder(font.getGlyphOrder())
@@ -313,90 +411,120 @@ def add_gsub_features(font, fea):
         record.Feature.LookupCount = len(record.Feature.LookupListIndex)
 
 
-def build_font():
-    font = TTFont(SOURCE, recalcTimestamp=False)
-    glyf, hmtx = font["glyf"], font["hmtx"]
-    upem = font["head"].unitsPerEm
-    os2 = font["OS/2"]
+def _logo_centre(os2, upem, mark_px, score_px):
+    """Vertical centre aligned with the score digits beside a mark."""
     def content_middle(px):
         # Browsers round ascent and descent to whole pixels before placing the baseline.
         return (round(os2.sTypoAscender * px / upem) + round(os2.sTypoDescender * px / upem)) / 2
 
-    def logo_centre(mark_px, score_px):
-        # Flex centring lines up the content-area middles of mark and score; the logo
-        # goes on the middle of the score's digits instead, which sit lower.
-        digit_drop = content_middle(score_px) - os2.sCapHeight * score_px / upem / 2
-        return (content_middle(mark_px) - digit_drop) * upem / mark_px
-    tracking = round(TRACKING_EM * upem)
-    for name in font.getGlyphOrder():
-        advance, lsb = hmtx[name]
-        if advance:
-            hmtx[name] = (max(0, advance + tracking), lsb)
+    # Flex centring lines up the content-area middles of mark and score; the logo
+    # goes on the middle of the score's digits instead, which sit lower.
+    digit_drop = content_middle(score_px) - os2.sCapHeight * score_px / upem / 2
+    return (content_middle(mark_px) - digit_drop) * upem / mark_px
 
-    palette, colr, names, small = [], {}, {}, []
-    cmap = font.getBestCmap()
 
-    def glyphs(text):
+def _build_gsub_fea(cmap: dict[int, str], marks: dict[str, tuple[str, str]], small_rules: list[str]) -> str:
+    """Build OpenType feature text replacing only whole rating mark names."""
+    def glyphs(text: str) -> str:
         return " ".join(cmap[ord(c)] for c in text)
 
-    for key, (word, box, layers, fallback) in logos().items():
+    # A name becomes its logo only as the whole mark: nothing may come before or after it.
+    # Longer names go first, so "RT Audience" is tried before "RT".
+    ligatures = {f"sub {glyphs(part)} by logo.{key};" for part, key in marks.values()}
+    rules = []
+    for name, (part, _key) in sorted(marks.items(), key=lambda item: (-len(item[0]), item[0])):
+        first, *others = glyphs(part).split()
+        rest = glyphs(name[len(part):])
+        marked_others = " ".join(f"{g}'" for g in others)
+        marked = f"{first}' {marked_others}"
+        rules += [
+            f"ignore sub @ANY {marked} {rest};",
+            f"ignore sub {marked} {rest} @ANY;",
+            f"sub {first}' lookup LOGOS {marked_others} {rest};",
+        ]
+
+    # rlig survives where browsers drop liga; Jakarta's calt only touches x and - after digits.
+    return f"""
+languagesystem DFLT dflt;
+languagesystem latn dflt;
+@ANY = [{" ".join(sorted(set(cmap.values())))}];
+lookup LOGOS {{ {" ".join(sorted(ligatures))} }} LOGOS;
+lookup NAMES {{ {" ".join(rules)} }} NAMES;
+lookup SMALL {{ {" ".join(small_rules)} }} SMALL;
+feature liga {{ lookup NAMES; }} liga;
+feature rlig {{ lookup NAMES; }} rlig;
+feature ss01 {{ lookup SMALL; }} ss01;
+"""
+
+
+def _set_font_names(font: TTFont) -> None:
+    name_table = font["name"]
+    for name_id in (1, 3, 4, 6, 16, 17):
+        name_table.removeNames(nameID=name_id)
+    name_table.setName("Silo Rating Logos", 1, 3, 1, 0x409)
+    name_table.setName("Silo Rating Logos Medium", 3, 3, 1, 0x409)
+    name_table.setName("Silo Rating Logos Medium", 4, 3, 1, 0x409)
+    name_table.setName("SiloRatingLogos-Medium", 6, 3, 1, 0x409)
+    name_table.setName(
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1. "
+        "The rating logos are their owners' trademarks.",
+        13, 3, 1, 0x409,
+    )
+
+
+def build_font(
+    manifest_path: Path = DEFAULT_MANIFEST,
+    source_font: Path = DEFAULT_SOURCE_FONT,
+    logos_dir: Path = DEFAULT_LOGOS_DIR,
+) -> TTFont:
+    """Build the subsetted WOFF2 rating-logo font from manifest.json and SVGs."""
+    marks = resolve_marks(manifest_path)
+    specs = _logo_specs(logos_dir)
+
+    used_keys = {key for _, key in marks.values()}
+    unknown_keys = sorted(used_keys - set(specs))
+    if unknown_keys:
+        raise ValueError(f"marks reference undefined logo keys: {unknown_keys}")
+    unused_keys = sorted(set(specs) - used_keys)
+    if unused_keys:
+        raise ValueError(f"logo specs contain unused keys: {unused_keys}")
+
+    font = TTFont(source_font, recalcTimestamp=False)
+    glyf, hmtx = font["glyf"], font["hmtx"]
+    upem = font["head"].unitsPerEm
+    os2 = font["OS/2"]
+
+    tracking = round(TRACKING_EM * upem)
+    for glyph_name in font.getGlyphOrder():
+        advance, lsb = hmtx[glyph_name]
+        if advance:
+            hmtx[glyph_name] = (max(0, advance + tracking), lsb)
+
+    palette, colr, small = [], {}, []
+    for key, (box, layers, fallback) in specs.items():
         heights = ICON_HEIGHTS if box[2] / box[3] <= ICON_MAX_ASPECT else HEIGHTS
         for suffix, height_em in heights.items():
-            centre_y = logo_centre(*SIZES[suffix])
+            centre_y = _logo_centre(os2, upem, *SIZES[suffix])
             base = f"logo.{key}{suffix}"
             colr[base] = []
             for i, (rgb, draw) in enumerate(layers):
                 if rgb not in palette:
                     palette.append(rgb)
                 layer = f"{base}.l{i}"
-                glyf[layer], _ = draw_glyph([draw], box, height_em, upem, centre_y)
+                glyf[layer], _ = _draw_glyph([draw], box, height_em, upem, centre_y)
                 colr[base].append((layer, palette.index(rgb)))
             # The base glyph holds the fallback layers, for renderers without COLR.
             fallback_draws = [layers[i][1] for i in fallback]
-            glyf[base], advance = draw_glyph(fallback_draws, box, height_em, upem, centre_y)
-            for name in [base] + [layer for layer, _ in colr[base]]:
-                glyf[name].recalcBounds(glyf)
-                hmtx[name] = (advance, getattr(glyf[name], "xMin", 0))
-        names[word] = (word, key)
+            glyf[base], advance = _draw_glyph(fallback_draws, box, height_em, upem, centre_y)
+            for glyph_name in [base] + [layer for layer, _ in colr[base]]:
+                glyf[glyph_name].recalcBounds(glyf)
+                hmtx[glyph_name] = (advance, getattr(glyf[glyph_name], "xMin", 0))
         small.append(f"sub logo.{key} by logo.{key}.sm;")
-    names.update(LABELLED)
-
-    # A name becomes its logo only as the whole mark: nothing may come before or after it.
-    # Longer names go first, so "RT Audience" is tried before "RT".
-    ligatures = {f"sub {glyphs(part)} by logo.{key};" for part, key in names.values()}
-    rules = []
-    for name, (part, key) in sorted(names.items(), key=lambda item: (-len(item[0]), item[0])):
-        first, *others = glyphs(part).split()
-        rest = glyphs(name[len(part):])
-        marked_others = " ".join(f"{g}'" for g in others)
-        marked = f"{first}' {marked_others}"
-        rules += [f"ignore sub @ANY {marked} {rest};", f"ignore sub {marked} {rest} @ANY;",
-                  f"sub {first}' lookup LOGOS {marked_others} {rest};"]
 
     font["COLR"] = buildCOLR(colr, version=0)
     font["CPAL"] = buildCPAL([[(r / 255, g / 255, b / 255, 1.0) for r, g, b in palette]])
-    # rlig survives where browsers drop liga; Jakarta's calt only touches x and - after digits.
-    add_gsub_features(font, f"""
-languagesystem DFLT dflt;
-languagesystem latn dflt;
-@ANY = [{" ".join(sorted(set(cmap.values())))}];
-lookup LOGOS {{ {" ".join(sorted(ligatures))} }} LOGOS;
-lookup NAMES {{ {" ".join(rules)} }} NAMES;
-lookup SMALL {{ {" ".join(small)} }} SMALL;
-feature liga {{ lookup NAMES; }} liga;
-feature rlig {{ lookup NAMES; }} rlig;
-feature ss01 {{ lookup SMALL; }} ss01;
-""")
-
-    names = font["name"]
-    for name_id in (1, 3, 4, 6, 16, 17):
-        names.removeNames(nameID=name_id)
-    names.setName("Silo Rating Logos", 1, 3, 1, 0x409)
-    names.setName("Silo Rating Logos Medium", 3, 3, 1, 0x409)
-    names.setName("Silo Rating Logos Medium", 4, 3, 1, 0x409)
-    names.setName("SiloRatingLogos-Medium", 6, 3, 1, 0x409)
-    names.setName("This Font Software is licensed under the SIL Open Font License, Version 1.1. "
-                  "The rating logos are their owners' trademarks.", 13, 3, 1, 0x409)
+    _add_gsub_features(font, _build_gsub_fea(font.getBestCmap(), marks, small))
+    _set_font_names(font)
 
     options = Options()
     # What browsers apply by default, plus ss01; marks never ask for fractions or figure styles.
@@ -410,11 +538,81 @@ feature ss01 {{ lookup SMALL; }} ss01;
     return font
 
 
-def main():
+def build_css(
+    manifest_path: Path = DEFAULT_MANIFEST,
+    source_font: Path = DEFAULT_SOURCE_FONT,
+    logos_dir: Path = DEFAULT_LOGOS_DIR,
+) -> str:
+    """Render the complete silo-rating-logos.css with the embedded WOFF2 font."""
     woff2 = io.BytesIO()
-    build_font().save(woff2)
-    OUTPUT.write_text(CSS.replace("FONT_DATA", base64.b64encode(woff2.getvalue()).decode()))
+    build_font(manifest_path=manifest_path, source_font=source_font, logos_dir=logos_dir).save(woff2)
+    return CSS.replace("FONT_DATA", base64.b64encode(woff2.getvalue()).decode("ascii"))
+
+
+def _split_css_and_font(css_text: str) -> tuple[str, TTFont]:
+    match = FONT_DATA_PATTERN.search(css_text)
+    if not match:
+        raise ValueError("CSS contains no embedded WOFF2 data URI")
+    skeleton = FONT_DATA_PATTERN.sub('url("data:font/woff2;base64,FONT_DATA")', css_text, count=1)
+    font = TTFont(io.BytesIO(base64.b64decode(match.group(1))))
+    return skeleton, font
+
+
+def check_css(
+    css_path: Path = DEFAULT_OUTPUT_CSS,
+    manifest_path: Path = DEFAULT_MANIFEST,
+    source_font: Path = DEFAULT_SOURCE_FONT,
+    logos_dir: Path = DEFAULT_LOGOS_DIR,
+) -> None:
+    """Verify css_path matches the CSS rules and OpenType font tables built now.
+
+    Comparing decoded font tables rather than raw WOFF2 bytes keeps the check
+    deterministic across Brotli library versions while still catching any edit
+    to glyphs, metrics, colours, GSUB ligatures, or CSS rules.
+    """
+    existing_text = Path(css_path).read_text(encoding="utf-8")
+    expected_text = build_css(
+        manifest_path=manifest_path,
+        source_font=source_font,
+        logos_dir=logos_dir,
+    )
+
+    existing_css, existing_font = _split_css_and_font(existing_text)
+    expected_css, expected_font = _split_css_and_font(expected_text)
+
+    if existing_css != expected_css:
+        raise ValueError(f"{css_path} CSS rules or header differ from build.py; run 'make logos'")
+    if existing_font.getGlyphOrder() != expected_font.getGlyphOrder():
+        raise ValueError(f"{css_path} embedded font glyph order differs from build.py; run 'make logos'")
+    if set(existing_font.keys()) != set(expected_font.keys()):
+        raise ValueError(f"{css_path} embedded font tables differ from build.py; run 'make logos'")
+    for tag in sorted(expected_font.keys()):
+        if tag == "GlyphOrder":
+            continue
+        if existing_font.getTableData(tag) != expected_font.getTableData(tag):
+            raise ValueError(f"{css_path} embedded font table {tag!r} differs from build.py; run 'make logos'")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build or verify extras/silo-rating-logos.css.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify the committed CSS matches manifest.json and extras/logos without writing.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.check:
+        try:
+            check_css()
+        except ValueError as err:
+            print(f"build.py: {err}", file=sys.stderr)
+            return 1
+        return 0
+
+    DEFAULT_OUTPUT_CSS.write_text(build_css(), encoding="utf-8")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

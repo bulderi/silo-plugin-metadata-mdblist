@@ -1,4 +1,4 @@
-.PHONY: build build-all test lint clean logos
+.PHONY: build build-all test lint clean logos logos-check
 
 BINARY=plugin
 PLATFORMS ?= $(shell jq -r '.supported_platforms[] | "\(.os)/\(.arch)"' manifest.json)
@@ -20,7 +20,11 @@ clean:
 	rm -rf $(BINARY) dist
 
 logos:
-	python3 extras/font/build.py
+	PYTHONDONTWRITEBYTECODE=1 python3 extras/font/build.py
+
+logos-check:
+	PYTHONDONTWRITEBYTECODE=1 python3 extras/font/build.py --check
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s extras/font -p 'test_*.py'
 
 build-all:
 	@test -n "$(PLATFORMS)" || { echo "PLATFORMS is empty (is jq installed?)" >&2; exit 1; }

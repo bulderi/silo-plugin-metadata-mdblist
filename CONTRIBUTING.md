@@ -46,8 +46,9 @@ golangci-lint run ./...
 ```
 
 The manifest command must exit successfully, and `gofmt -l .` and
-`golangci-lint` must report nothing. After changing `extras/font` or
-`extras/logos`, run `make logos` and commit the regenerated CSS. A new rating
+`golangci-lint` must report nothing. After changing `extras/font`,
+`extras/logos`, or `rating_sources` in `manifest.json`, run `make logos` and
+`make logos-check`, and commit the regenerated CSS. A new rating
 source needs a mapping in `provider/provider.go`, a declaration in
 `manifest.json` (the manifest test fails when the two disagree), and a pinned
 value scale if MDBList sends it
