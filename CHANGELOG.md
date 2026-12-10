@@ -9,6 +9,29 @@ version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
 
+## 1.1.0 — 2026-12-10
+
+The plugin itself is unchanged from 1.0.3; this release updates the web rating
+logos companion in `extras/`.
+
+- Replaced the ligature-font stylesheet (`extras/silo-rating-logos.css`) with
+  the self-contained offline script `extras/silo-rating-logos.js`. It embeds
+  every SVG as a `data:image/svg+xml` URI with zero external network requests,
+  watches Silo's rating spans with a `MutationObserver` without replacing React
+  DOM nodes, and works through a reverse proxy (Caddy or nginx) or a browser
+  userscript manager.
+- Added full enabled rating sources on web title pages beyond Silo's
+  three-rating server cap via a fail-open same-origin `fetch` wrapper, skipping
+  unrated zero scores for built-in IMDb and TMDB.
+- Added Roger Ebert's SVG mark, transparent Letterboxd dots, score-aware
+  Tomatometer (fresh/rotten) and Popcornmeter (upright/spilled) icons, and
+  Metacritic's square critic and circular user icons with official score
+  colors.
+- Deepened `extras/build.py` and `extras/runtime.js` onto a single resolved
+  rating-source catalog, unified in-flight capabilities caching with non-JSON
+  body cancellation, and aligned the Python and Node test suites to module
+  seams.
+
 ## 1.0.3 — 2026-12-10
 
 - Control fields (`error`, `response`, `type`) are now decoded strictly
