@@ -7,7 +7,7 @@ with embedded SVG data URIs and CSS rules:
      React's nodes, stamping data-srl-source, data-srl-size, and score-derived
      data-srl-tier attributes on matched entries.
   2. Injects a stylesheet drawing the official SVG logos from embedded
-     data:image/svg+xml URIs and color-coded Metacritic score badges, while
+     data:image/svg+xml URIs and Metacritic's official score colors, while
      leaving non-logo sources untouched in Silo's native typography.
 
 Display names, scales, and percent flags for declared Rating Sources come
@@ -82,7 +82,7 @@ class SourceSpec:
     label_only_without_tier: bool = False
     tier_kind: str | None = None  # "rt" (percent, 60%) or "mc" (non-percent, 61%/40%)
     tier_logos: tuple[tuple[str, str], ...] = ()
-    badge_radius: str | None = None
+    colored_score: bool = False
 
 
 def _local_tag(tag: str) -> str:
@@ -131,13 +131,38 @@ def _transform_letterboxd(root: ET.Element, asset: LogoAsset) -> None:
             child.set("clip-path", "url(#srl-lb-pill)")
 
 
-def _transform_metacritic(root: ET.Element, asset: LogoAsset) -> None:
-    """Keep only the 3 icon paths inside 0 0 40 40; drop the wordmark path."""
+def _transform_metacritic_circle(root: ET.Element, asset: LogoAsset) -> None:
+    """Keep only the 3 circular icon paths inside 0 0 40 40; drop the wordmark path."""
     paths = [c for c in list(root) if _local_tag(c.tag) == "path"]
     if len(paths) < 3:
         raise ValueError(f"{asset.filename}: expected at least 3 icon paths, found {len(paths)}")
     for extra in paths[3:]:
         root.remove(extra)
+
+
+def _transform_metacritic_square(root: ET.Element, asset: LogoAsset) -> None:
+    """Frame Metacritic's official tilted M in a rounded square for critic Metascores."""
+    paths = [c for c in list(root) if _local_tag(c.tag) == "path"]
+    if len(paths) < 3:
+        raise ValueError(f"{asset.filename}: expected at least 3 icon paths, found {len(paths)}")
+    m_path = paths[1]
+    for child in list(root):
+        if child is not m_path:
+            root.remove(child)
+    frame = ET.Element(
+        f"{{{SVG_NS}}}rect",
+        {
+            "x": "2",
+            "y": "2",
+            "width": "36",
+            "height": "36",
+            "rx": "7",
+            "fill": "#000000",
+            "stroke": "#ffbd3f",
+            "stroke-width": "4",
+        },
+    )
+    root.insert(0, frame)
 
 
 def _transform_mdblist(root: ET.Element, asset: LogoAsset) -> None:
@@ -162,7 +187,8 @@ LOGO_ASSETS: dict[str, LogoAsset] = {
     "rt_rotten": LogoAsset("rt-tomatometer-rotten.svg", (0.0, 0.0, 80.0, 80.0)),
     "rt_popcorn_fresh": LogoAsset("rt-popcornmeter-positive.svg", (10.0, 0.0, 60.0, 80.0)),
     "rt_popcorn_rotten": LogoAsset("rt-popcornmeter-negative.svg", (0.0, 0.0, 74.0, 80.0)),
-    "metacritic": LogoAsset("metacritic-logo.svg", (0.0, 0.0, 40.0, 40.0), _transform_metacritic),
+    "metacritic_square": LogoAsset("metacritic-logo.svg", (0.0, 0.0, 40.0, 40.0), _transform_metacritic_square),
+    "metacritic_circle": LogoAsset("metacritic-logo.svg", (0.0, 0.0, 40.0, 40.0), _transform_metacritic_circle),
     "myanimelist": LogoAsset("myanimelist-favicon.svg", (0.0, 0.0, 192.0, 192.0)),
     "mdblist": LogoAsset("mdblist-safari-pinned-tab.svg", (0.0, 0.0, 512.0, 512.0), _transform_mdblist),
 }
@@ -185,15 +211,14 @@ SOURCE_SPECS: dict[str, SourceSpec] = {
         tier_logos=(("fresh", "rt_popcorn_fresh"), ("rotten", "rt_popcorn_rotten")),
     ),
     "metacritic": SourceSpec(
-        logo="metacritic",
+        logo="metacritic_square",
         tier_kind="mc",
-        badge_radius="0.25rem",
+        colored_score=True,
     ),
     "metacritic_user": SourceSpec(
-        logo="metacritic",
-        label_prefix="MC",
+        logo="metacritic_circle",
         tier_kind="mc",
-        badge_radius="9999px",
+        colored_score=True,
     ),
     "myanimelist": SourceSpec(logo="myanimelist"),
     "mdblist": SourceSpec(logo="mdblist"),
@@ -385,7 +410,7 @@ def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
 
     wordmark_ids = [sid for sid, spec in SOURCE_SPECS.items() if spec.wordmark]
     labelled_specs = [(sid, spec) for sid, spec in SOURCE_SPECS.items() if spec.label_prefix is not None]
-    badge_specs = [(sid, spec) for sid, spec in SOURCE_SPECS.items() if spec.badge_radius is not None]
+    colored_score_specs = [sid for sid, spec in SOURCE_SPECS.items() if spec.colored_score]
 
     def _label_sel(sid: str, spec: SourceSpec, size_attr: str = "") -> str:
         tier_guard = ":not([data-srl-tier])" if spec.label_only_without_tier else ""
@@ -452,17 +477,13 @@ def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
             f"{_label_sel(sid, spec)} {{\n  content: {lit};\n  content: {lit} / \"\";\n}}"
         )
 
-    if badge_specs:
+    if colored_score_specs:
         blocks.append(
-            ",\n".join(f'[data-srl-source="{sid}"][data-srl-tier] > span:last-child' for sid, _ in badge_specs)
-            + " {\n  padding: 0.08em 0.34em;\n  line-height: 1.15;\n  color: #141417;\n  text-shadow: none;\n  background-color: var(--srl-mc-bg);\n}"
+            ",\n".join(f'[data-srl-source="{sid}"][data-srl-tier] > span:last-child' for sid in colored_score_specs)
+            + " {\n  color: var(--srl-mc-color);\n}"
         )
-        for sid, spec in badge_specs:
-            blocks.append(
-                f'[data-srl-source="{sid}"][data-srl-tier] > span:last-child {{\n  border-radius: {spec.badge_radius};\n}}'
-            )
         for tier, color in MC_TIER_COLORS:
-            blocks.append(f'[data-srl-tier="{tier}"] > span:last-child {{\n  --srl-mc-bg: {color};\n}}')
+            blocks.append(f'[data-srl-tier="{tier}"] > span:last-child {{\n  --srl-mc-color: {color};\n}}')
 
     return "\n".join(blocks)
 
@@ -510,7 +531,8 @@ def build_js(
 /*
  * Rating logos for the Silo web app: IMDb, Letterboxd, Rotten Tomatoes
  * (Tomatometer fresh/rotten and Popcornmeter upright/spilled), Metacritic
- * (critics and users with score-tiered badges), MyAnimeList and MDBList.
+ * (square critic icon, circular user icon, and official score colors),
+ * MyAnimeList and MDBList.
  * Generated by extras/build.py from extras/runtime.js; edit those files, not this one.
  *
  * Offline and self-contained: this script embeds every SVG as a

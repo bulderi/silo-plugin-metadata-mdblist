@@ -137,8 +137,8 @@ with Silo's text-size settings.
 | Letterboxd | Letterboxd's three dots |
 | RT | Tomatometer fresh tomato (60%+) or rotten splat (<60%) |
 | RT Audience | Popcornmeter upright popcorn (60%+) or spilled popcorn (<60%) |
-| Metacritic | Metacritic's icon, plus green (61+), yellow (40–60), or red (<40) score badge |
-| MC Users | The same icon followed by "Users", plus green (6.1+), yellow (4.0–6.0), or red (<4.0) pill |
+| Metacritic | Metacritic's square icon, with green (61+), yellow (40–60), or red (<40) score |
+| MC Users | Metacritic's circular icon, with green (6.1+), yellow (4.0–6.0), or red (<4.0) score |
 | MAL | MyAnimeList's icon |
 | MDBList | MDBList's icon |
 

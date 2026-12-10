@@ -63,7 +63,6 @@ class RatingLogoBuilderTest(unittest.TestCase):
             suffixes,
             {
                 "rt_audience": "Audience",
-                "metacritic_user": "Users",
             },
         )
         self.assertEqual(
@@ -97,7 +96,7 @@ class RatingLogoBuilderTest(unittest.TestCase):
                 build.resolve_marks(_write_manifest(tmp, dup_id))
 
             # Renaming a labelled Rating Source away from its logo prefix fails.
-            renamed = _mutate_source(base, "metacritic_user", name="Metacritic Score")
+            renamed = _mutate_source(base, "rt_audience", name="Popcornmeter")
             with self.assertRaisesRegex(ValueError, "logo prefix"):
                 build.resolve_marks(_write_manifest(tmp, renamed))
 
@@ -181,11 +180,12 @@ class RatingLogoBuilderTest(unittest.TestCase):
         # Embedded CSS/SVG data lives below runtime logic so the JS stays readable at the top.
         self.assertLess(js_text.index("function start()"), js_text.index("function embeddedCss()"))
 
-        # Suffix ::after rules provide empty CSS alt text to prevent screen-reader duplication.
+        # Fallback suffix ::after rule provides empty CSS alt text to prevent screen-reader duplication.
         self.assertIn('content: "Audience" / "";', css)
-        self.assertIn('content: "Users" / "";', css)
+        self.assertNotIn('content: "Users"', css)
 
-        # Metacritic high/mid/low score tiers are styled in CSS.
+        # Metacritic high/mid/low score tiers color the score text without background boxes.
+        self.assertIn("color: var(--srl-mc-color);", css)
         for tier in ("high", "mid", "low"):
             self.assertIn(f'[data-srl-tier="{tier}"]', css)
 
