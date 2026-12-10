@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "bulderi.mdblist-plus",
-        "version": "1.0.3",
+        "version": "1.1.0",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -134,30 +134,30 @@
         }
       },
       "repo_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist",
-      "checksums_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.0.3/checksums.txt",
+      "checksums_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.1.0/checksums.txt",
       "binaries": {
         "darwin/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.0.3/plugin-darwin-arm64",
-          "checksum": "05a5b2da2cacd23fd24905471d654db81eb3ba6523e1d8b264f6502b4293d5bd"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.1.0/plugin-darwin-arm64",
+          "checksum": "547a1f8d24eea1ea5eaef66ed65cf82c431cff4845b79bc55aa06f6ebf282aff"
         },
         "freebsd/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.0.3/plugin-freebsd-amd64",
-          "checksum": "a93c4d127d58ed010ed87e14e4f09803c1dda464f8a8469095b7d37cc84168af"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.1.0/plugin-freebsd-amd64",
+          "checksum": "f34dde6a2d69d8cfa6a4e977e86ae364705e38139bebb974f4c402758c7d3bb6"
         },
         "freebsd/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.0.3/plugin-freebsd-arm64",
-          "checksum": "c69505d8dcc538693cb844ce5ee9fe1b1aa50dbffeb3d553e16bc4a2ffe59f2f"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.1.0/plugin-freebsd-arm64",
+          "checksum": "0cda295a76a047ca51768e1b7b4929f0f0253f042bd9655192cf801cb1c0571d"
         },
         "linux/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.0.3/plugin-linux-amd64",
-          "checksum": "35faffc5a6e311e671871301bb40c9cade88172d2e3e2ab2010081e809993534"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.1.0/plugin-linux-amd64",
+          "checksum": "e57f5598563f28b4fb126ecb4e2221247d3525375de1c9799b83461531d13705"
         },
         "linux/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.0.3/plugin-linux-arm64",
-          "checksum": "8bbcbec59a5814643890fd746625c54f71b63bb613d8bb0ad3c990b34d986092"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.1.0/plugin-linux-arm64",
+          "checksum": "a264d4e68851d26f62379efd7cd8e1a1c92d5208ee96dc156b15c2ecd982b3c9"
         }
       },
-      "bundle_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.0.3/plugin.sigstore.json"
+      "bundle_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.1.0/plugin.sigstore.json"
     }
   ]
 }
