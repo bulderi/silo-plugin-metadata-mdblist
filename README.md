@@ -45,7 +45,7 @@ Checked against the official 0.5.2.
   Ebert, and MyAnimeList as well, and declares eight rating sources to Silo,
   Letterboxd first. The official plugin declares three: the two Rotten Tomatoes
   scores and MDBList's.
-- **Rating logos.** `extras/silo-rating-logos.css` shows the logos of IMDb and
+- **Rating logos.** `extras/silo-rating-logos.js` shows the logos of IMDb and
   of the rating sources this build declares in the web app (see
   [Rating logos](#rating-logos)).
 - **Its own plugin.** Its plugin ID is `bulderi.mdblist-plus`, it has its
@@ -124,72 +124,78 @@ plugin.
 
 ## Rating logos
 
-`extras/silo-rating-logos.css` replaces rating text marks with logos wherever
-Silo shows a rating: title pages, the home hero, the Watch Tonight card, and
-the Watch Together picker. Wordmarks are as tall as TMDB's logo; compact icons
-are taller, so every logo looks about the same size.
+`extras/silo-rating-logos.js` replaces rating text marks with embedded SVG
+logos wherever Silo shows a rating: title pages, the home hero, the Watch
+Tonight card, and the Watch Together picker. Wordmarks match TMDB's height
+(`0.625rem` on title pages, `0.5rem` on small ratings); compact icons draw
+taller (`0.875rem` and `0.6875rem`) so every logo feels balanced and scales
+with Silo's text-size settings.
 
 | Mark | Logo |
 | --- | --- |
 | IMDb | IMDb's primary logo |
 | Letterboxd | Letterboxd's three dots |
-| RT | Rotten Tomatoes' tomato logo |
-| RT Audience | The same logo, followed by "Audience" |
-| Metacritic | The icon of Metacritic's logo |
-| MC Users | The same icon, followed by "Users" |
+| RT | Tomatometer fresh tomato (60%+) or rotten splat (<60%) |
+| RT Audience | Popcornmeter upright popcorn (60%+) or spilled popcorn (<60%) |
+| Metacritic | Metacritic's icon, plus green (61+), yellow (40–60), or red (<40) score badge |
+| MC Users | The same icon followed by "Users", plus green (6.1+), yellow (4.0–6.0), or red (<4.0) pill |
 | MAL | MyAnimeList's icon |
 | MDBList | MDBList's icon |
 
-Roger Ebert keeps its text. The logos come from a font embedded in the file,
-so no request leaves the page. They are their owners' trademarks, taken from
-the owners' own sites for personal use; the source files are in
-`extras/logos`.
-
-Silo names a rating's source only in its text, which CSS cannot read but a
-font can. The file's font is Silo's own typeface, Plus Jakarta Sans Medium,
-in which those source names draw as the logos. Only a whole name does, so a
-mark such as "RT Top Critics" keeps its text, and each logo lands on its own
-rating whichever ratings you turn on. Every other mark keeps its text in the
-same letters, drawn fully opaque and without the home hero's text shadow,
-because browsers apply both to the logos too. If Silo changes its markup, the
-text shows again.
+`extras/silo-rating-logos.js` embeds every SVG inside the file and makes zero
+network requests. Only exact source names get logos, so partial marks such as
+"RT Top Critics" and text-only sources like Roger Ebert stay in Silo's native
+text, weight, and hero shadow. Screen readers and copy-paste still see the
+original names, and if Silo changes its markup the plain text shows again. The
+logos are their owners' trademarks, taken from the owners' own sites for
+personal use; the source files are in `extras/logos`.
 
 Load the file in one of these ways:
 
-- **Your reverse proxy** serves the file and makes the page load it, for every
-  user and across Silo updates. Stock Caddy can do it with the block below. A
-  proxy that rewrites responses, such as nginx with `sub_filter`, can instead
-  add `<link rel="stylesheet" href="/silo-custom/rating-logos.css">` before
-  `</head>`. Silo's Content-Security-Policy still applies: it allows the
-  same-origin stylesheet and its embedded font, and blocks scripts.
-- **A browser extension** for user styles, such as Stylus, with the file's
-  contents and your Silo address as the site. It works only in browsers where
-  you install it.
+- **Your reverse proxy** serves `extras/silo-rating-logos.js` on the same
+  origin and loads it in Silo's page, for every user and across Silo updates.
+  Stock Caddy can do it without plugins via the block below; proxies that
+  rewrite HTML, such as nginx with `sub_filter`, can inject
+  `<script defer src="/silo-custom/rating-logos.js"></script>` before
+  `</head>`. Silo's Content-Security-Policy (`script-src 'self'`,
+  `style-src 'self' 'unsafe-inline'`, `img-src ... data:`) allows a same-origin
+  script file, its inline `<style>`, and its embedded SVG data URIs while
+  continuing to block inline and third-party scripts.
+- **A browser userscript manager** such as Tampermonkey, Violentmonkey, or
+  Safari Userscripts: install or paste `extras/silo-rating-logos.js` directly
+  and change `@match` to your Silo address (for example
+  `https://silo.example.com/*`). The script declares `@grant none` and needs no
+  privileged APIs. It runs only in browsers where you install it.
 
-### Stock Caddy
+### Reverse proxy examples
 
-Silo's page links one stylesheet, `/assets/index-<hash>.css`. Caddy answers
-that URL with two `@import` rules, one for Silo's own file and one for the
-logos, so Silo's HTML and headers stay untouched. Put the CSS at
-`/etc/caddy/silo-custom/rating-logos.css`:
+Put `extras/silo-rating-logos.js` at `/etc/caddy/silo-custom/rating-logos.js`
+(Caddy) or `/etc/nginx/silo-custom/rating-logos.js` (nginx).
+
+**Stock Caddy** (no plugins or custom `xcaddy` build needed):
+
+Silo preloads one `vendor-react-<hash>.js` chunk on startup that has only named
+exports. Caddy wraps that URL with a two-line ES module that re-exports Silo's
+bundle and dynamically imports the logos script, leaving Silo's HTML, headers,
+and Brotli compression untouched:
 
 ```caddy
 silo.example.com {
-	handle /silo-custom/rating-logos.css {
+	handle /silo-custom/rating-logos.js {
 		header Cache-Control "no-cache"
 		root * /etc/caddy
 		file_server
 	}
 
-	@main_css {
-		path_regexp ^/assets/index-[A-Za-z0-9_-]+\.css$
+	@vendor_react_js {
+		path_regexp ^/assets/vendor-react-[A-Za-z0-9_-]+\.js$
 		not query orig=1
 	}
-	handle @main_css {
-		header Content-Type "text/css; charset=utf-8"
+	handle @vendor_react_js {
+		header Content-Type "text/javascript; charset=utf-8"
 		header Cache-Control "public, max-age=3600"
-		respond * `@import url("{re.main_css.0}?orig=1");
-@import url("/silo-custom/rating-logos.css");
+		respond `export * from "{re.vendor_react_js.0}?orig=1";
+import("/silo-custom/rating-logos.js").catch(Function.prototype);
 ` 200
 	}
 
@@ -199,13 +205,39 @@ silo.example.com {
 }
 ```
 
-Keep `{re.main_css.0}`: it is the cleaned match, while the raw request path
-would put text from the request into the response. Keep `respond *` too,
-because Caddy reads a body that starts with `@` as a matcher.
+Keep `{re.vendor_react_js.0}` (the cleaned match rather than raw request text)
+and `Function.prototype` (a no-op error handler without `{}` braces that Caddy
+would read as a placeholder), so Silo still starts normally if
+`rating-logos.js` is missing. Do not widen the regexp to `index-*.js`: Vite
+also emits lazy page chunks named `index-<hash>.js` with default exports, which
+`export *` does not re-export. Silo marks its bundles `immutable`, so browsers
+that already cached `vendor-react` pick up the logos after a hard reload or the
+next Silo build; if Silo renames that chunk, the plain text marks return.
 
-Silo marks its stylesheet as cacheable for a year, so a browser that already
-has it shows the logos only after a hard reload or the next Silo build. If a
-Silo build renames the file, the rule stops matching and the text marks return.
+**nginx** (`ngx_http_sub_module`, included in standard nginx builds):
+
+```nginx
+location = /silo-custom/rating-logos.js {
+    alias /etc/nginx/silo-custom/rating-logos.js;
+    default_type text/javascript;
+    add_header Cache-Control "no-cache";
+}
+
+location ~ ^/(assets|api)/ {
+    proxy_pass http://silo:8080;
+}
+
+location / {
+    proxy_pass http://silo:8080;
+    proxy_set_header Accept-Encoding "";
+    sub_filter '</head>' '<script defer src="/silo-custom/rating-logos.js"></script></head>';
+    sub_filter_once on;
+}
+```
+
+Clearing `Accept-Encoding` only on HTML routes lets `sub_filter` match
+`</head>` while keeping Silo's precompressed Brotli responses on `/assets/` and
+`/api/`.
 
 ---
 
@@ -326,12 +358,16 @@ The build takes its version from `manifest.json`, so Silo's plugin admin shows
 which build is installed. [CONTRIBUTING.md](CONTRIBUTING.md) lists the checks
 to run before a pull request.
 
-`make logos` rebuilds `extras/silo-rating-logos.css` with
-`extras/font/build.py`, which needs Python with fontTools and brotli (Debian:
-`python3-fonttools python3-brotli`). It adds the logos to
-`extras/font/PlusJakartaSans-Medium-latin.woff2` (SIL Open Font License,
-`extras/font/OFL.txt`) and keeps only printable ASCII, the characters source
-names use. A new logo is a glyph and a ligature for its source's name there.
+`make logos` rebuilds `extras/silo-rating-logos.js` with `extras/build.py`
+using only the Python 3 standard library. It reads declared rating source names,
+scales, and percent flags from `manifest.json`, prepares the source SVGs in
+`extras/logos` as `data:image/svg+xml` URIs, and bundles them with
+`extras/runtime.js` (a `MutationObserver` that stamps `data-srl-*` attributes
+without deleting, replacing, or reparenting React's DOM nodes and injects a
+`<style>` block drawing logos on `::before`). `make logos-check` verifies that
+the committed script matches `manifest.json`, `extras/runtime.js`, and
+`extras/logos`, runs `extras/test_build.py`, and runs the DOM runtime tests in
+`extras/test_runtime.mjs` with Node.js.
 
 ### Release
 

@@ -10,7 +10,7 @@ plugin-specific workflow.
 This repository is an independent fork of
 [`Silo-Server/silo-plugin-metadata-mdblist`](https://github.com/Silo-Server/silo-plugin-metadata-mdblist)
 and is maintained directly here — including the MDBList lookup client, rating
-sources, web CSS and ligature font in `extras/`, and its repository index
+sources, web rating logos script and SVGs in `extras/`, and its repository index
 (`index.json`, written by `cmd/genindex` from `internal/catalogindex`). Plugin
 contracts still belong in
 [`silo-plugin-sdk`](https://github.com/Silo-Server/silo-plugin-sdk), and host
@@ -22,8 +22,8 @@ Open an [issue](https://github.com/bulderi/silo-plugin-metadata-mdblist/issues)
 before changing which rating sources the plugin reports or declares, their
 order, or the advertised capability. Silo keeps at most eight declared rating
 sources per capability and shows them in declaration order, and
-`extras/silo-rating-logos.css` draws a logo only for a source whose name matches
-a ligature in `extras/font/build.py`.
+`extras/silo-rating-logos.js` draws a logo only for a source whose name matches
+an entry built by `extras/build.py`.
 
 ## Development setup
 
@@ -46,9 +46,10 @@ golangci-lint run ./...
 ```
 
 The manifest command must exit successfully, and `gofmt -l .` and
-`golangci-lint` must report nothing. After changing `extras/font`,
-`extras/logos`, or `rating_sources` in `manifest.json`, run `make logos` and
-`make logos-check`, and commit the regenerated CSS. A new rating
+`golangci-lint` must report nothing. After changing `extras/build.py`,
+`extras/runtime.js`, `extras/logos`, or `rating_sources` in `manifest.json`,
+run `make logos` and `make logos-check`, and commit the regenerated script. A
+new rating
 source needs a mapping in `provider/provider.go`, a declaration in
 `manifest.json` (the manifest test fails when the two disagree), and a pinned
 value scale if MDBList sends it

@@ -1,0 +1,577 @@
+"""Build extras/silo-rating-logos.js: self-contained rating logos for Silo web.
+
+Generates a single offline JavaScript file (compatible with both reverse-proxy
+<script> injection and browser userscript managers) by combining extras/runtime.js
+with embedded SVG data URIs and CSS rules:
+  1. Watches Silo's RatingEntry spans without deleting, replacing, or reparenting
+     React's nodes, stamping data-srl-source, data-srl-size, and score-derived
+     data-srl-tier attributes on matched entries.
+  2. Injects a stylesheet drawing the official SVG logos from embedded
+     data:image/svg+xml URIs and color-coded Metacritic score badges, while
+     leaving non-logo sources untouched in Silo's native typography.
+
+Display names, scales, and percent flags for declared Rating Sources come
+directly from manifest.json so renaming, rescaling, adding, or removing a
+source fails fast rather than silently drifting.
+
+Uses only the Python standard library.
+Run from anywhere: python3 extras/build.py [--check]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+EXTRAS = Path(__file__).resolve().parent
+REPO_ROOT = EXTRAS.parent
+DEFAULT_MANIFEST = REPO_ROOT / "manifest.json"
+DEFAULT_LOGOS_DIR = EXTRAS / "logos"
+DEFAULT_RUNTIME_TEMPLATE = EXTRAS / "runtime.js"
+DEFAULT_OUTPUT_JS = EXTRAS / "silo-rating-logos.js"
+SCRIPT_VERSION = "2.0.0"
+
+SVG_NS = "http://www.w3.org/2000/svg"
+XLINK_NS = "http://www.w3.org/1999/xlink"
+
+ET.register_namespace("", SVG_NS)
+ET.register_namespace("xlink", XLINK_NS)
+
+# Built-in marks Silo names itself without a manifest declaration (TMDB already
+# renders its own <img> logo in Silo).
+BUILTIN_MARKS: dict[str, str] = {"imdb": "IMDb"}
+# Declared rating_sources in manifest.json that intentionally keep plain text.
+TEXT_ONLY_SOURCES: frozenset[str] = frozenset({"rogerebert"})
+
+# Wordmarks match TMDB's height (h-2.5 = 0.625rem, h-2 = 0.5rem).
+# Compact icons draw slightly taller so they match wordmarks visually.
+WORDMARK_HEIGHTS = ("0.625rem", "0.5rem")
+ICON_HEIGHTS = ("0.875rem", "0.6875rem")
+
+
+@dataclass(frozen=True)
+class ManifestSource:
+    id: str
+    name: str
+    scale: float
+    percent: bool
+
+
+@dataclass(frozen=True)
+class LogoAsset:
+    filename: str
+    viewbox: tuple[float, float, float, float]
+    transform: Callable[[ET.Element, "LogoAsset"], None] | None = None
+
+    @property
+    def aspect_ratio(self) -> float:
+        return self.viewbox[2] / self.viewbox[3]
+
+
+@dataclass(frozen=True)
+class SourceSpec:
+    logo: str
+    wordmark: bool = False
+    label_prefix: str | None = None
+    label_only_without_tier: bool = False
+    tier_kind: str | None = None  # "rt" (percent, 60%) or "mc" (non-percent, 61%/40%)
+    tier_logos: tuple[tuple[str, str], ...] = ()
+    badge_radius: str | None = None
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _fmt_num(value: float) -> str:
+    if value == int(value):
+        return str(int(value))
+    return f"{value:.4f}".rstrip("0").rstrip(".")
+
+
+def _transform_imdb(root: ET.Element, _asset: LogoAsset) -> None:
+    """Drop the invisible clear-space helper rectangle outside the cropped viewBox."""
+    for child in list(root):
+        if _local_tag(child.tag) == "rect" and child.get("id") == "Clear_Space":
+            root.remove(child)
+
+
+def _transform_letterboxd(root: ET.Element, asset: LogoAsset) -> None:
+    """Clip the dark backdrop circle to a rounded stadium around the three dots."""
+    defs = next((c for c in root if _local_tag(c.tag) == "defs"), None)
+    if defs is None:
+        defs = ET.Element(f"{{{SVG_NS}}}defs")
+        root.insert(0, defs)
+    clip = ET.SubElement(defs, f"{{{SVG_NS}}}clipPath", {"id": "srl-lb-pill"})
+    x, y, w, h = asset.viewbox
+    r = h / 2
+    ET.SubElement(
+        clip,
+        f"{{{SVG_NS}}}rect",
+        {
+            "x": _fmt_num(x),
+            "y": _fmt_num(y),
+            "width": _fmt_num(w),
+            "height": _fmt_num(h),
+            "rx": _fmt_num(r),
+            "ry": _fmt_num(r),
+        },
+    )
+    for child in list(root):
+        tag = _local_tag(child.tag)
+        if tag in ("title", "desc"):
+            root.remove(child)
+        elif tag == "g":
+            child.set("clip-path", "url(#srl-lb-pill)")
+
+
+def _transform_metacritic(root: ET.Element, asset: LogoAsset) -> None:
+    """Keep only the 3 icon paths inside 0 0 40 40; drop the wordmark path."""
+    paths = [c for c in list(root) if _local_tag(c.tag) == "path"]
+    if len(paths) < 3:
+        raise ValueError(f"{asset.filename}: expected at least 3 icon paths, found {len(paths)}")
+    for extra in paths[3:]:
+        root.remove(extra)
+
+
+def _transform_mdblist(root: ET.Element, asset: LogoAsset) -> None:
+    """Color the monochrome pinned-tab icon in MDBList blue with white behind the cutout M."""
+    g = next((c for c in root if _local_tag(c.tag) == "g"), None)
+    if g is None:
+        raise ValueError(f"{asset.filename}: expected a <g> element")
+    g.set("fill", "#4284CA")
+    backing = ET.Element(
+        f"{{{SVG_NS}}}rect",
+        {"x": "80", "y": "100", "width": "352", "height": "312", "fill": "#FFFFFF"},
+    )
+    root.insert(list(root).index(g), backing)
+
+
+# Source SVG files in extras/logos and their tight display viewBoxes.
+LOGO_ASSETS: dict[str, LogoAsset] = {
+    "imdb": LogoAsset("IMDb_PrimaryLogo_Gold.svg", (130.5, 122.5, 640.5, 259.0), _transform_imdb),
+    "letterboxd": LogoAsset("letterboxd-decal-dots-pos-rgb.svg", (61.0, 180.0, 378.0, 140.0), _transform_letterboxd),
+    "rt_brand": LogoAsset("rt-tomato-logo.svg", (0.0, 0.0, 32.0, 32.0)),
+    "rt_fresh": LogoAsset("rt-tomatometer-fresh.svg", (0.0, 0.0, 80.0, 80.0)),
+    "rt_rotten": LogoAsset("rt-tomatometer-rotten.svg", (0.0, 0.0, 80.0, 80.0)),
+    "rt_popcorn_fresh": LogoAsset("rt-popcornmeter-positive.svg", (10.0, 0.0, 60.0, 80.0)),
+    "rt_popcorn_rotten": LogoAsset("rt-popcornmeter-negative.svg", (0.0, 0.0, 74.0, 80.0)),
+    "metacritic": LogoAsset("metacritic-logo.svg", (0.0, 0.0, 40.0, 40.0), _transform_metacritic),
+    "myanimelist": LogoAsset("myanimelist-favicon.svg", (0.0, 0.0, 192.0, 192.0)),
+    "mdblist": LogoAsset("mdblist-safari-pinned-tab.svg", (0.0, 0.0, 512.0, 512.0), _transform_mdblist),
+}
+
+# Single source-of-truth table wiring each handled Rating Source ID to its SVG,
+# label suffix behavior, score-tier rules, and optional score badge styling.
+SOURCE_SPECS: dict[str, SourceSpec] = {
+    "imdb": SourceSpec(logo="imdb", wordmark=True),
+    "letterboxd": SourceSpec(logo="letterboxd", wordmark=True),
+    "rt_critic": SourceSpec(
+        logo="rt_brand",
+        tier_kind="rt",
+        tier_logos=(("fresh", "rt_fresh"), ("rotten", "rt_rotten")),
+    ),
+    "rt_audience": SourceSpec(
+        logo="rt_brand",
+        label_prefix="RT",
+        label_only_without_tier=True,
+        tier_kind="rt",
+        tier_logos=(("fresh", "rt_popcorn_fresh"), ("rotten", "rt_popcorn_rotten")),
+    ),
+    "metacritic": SourceSpec(
+        logo="metacritic",
+        tier_kind="mc",
+        badge_radius="0.25rem",
+    ),
+    "metacritic_user": SourceSpec(
+        logo="metacritic",
+        label_prefix="MC",
+        tier_kind="mc",
+        badge_radius="9999px",
+    ),
+    "myanimelist": SourceSpec(logo="myanimelist"),
+    "mdblist": SourceSpec(logo="mdblist"),
+}
+
+MC_TIER_COLORS: tuple[tuple[str, str], ...] = (
+    ("high", "#00CE7A"),
+    ("mid", "#FFBD3F"),
+    ("low", "#FF6874"),
+)
+
+_SVG_SAFE_CHARS = " !'()*+,-./:;=?@[]^_`~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, ManifestSource]:
+    """Read declared rating_sources {id: ManifestSource} from manifest.json."""
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    for capability in manifest.get("capabilities", []):
+        if capability.get("type") != "metadata_provider.v1":
+            continue
+        raw_sources = capability.get("metadata", {}).get("rating_sources")
+        if not isinstance(raw_sources, list) or not raw_sources:
+            raise ValueError(f"{manifest_path}: capability has no rating_sources")
+        declared: dict[str, ManifestSource] = {}
+        for entry in raw_sources:
+            source_id = entry.get("id")
+            name = entry.get("name")
+            scale = entry.get("scale")
+            percent = bool(entry.get("percent", False))
+            if not source_id or not name:
+                raise ValueError(f"{manifest_path}: rating_sources entry missing id or name: {entry!r}")
+            if not isinstance(scale, (int, float)) or isinstance(scale, bool) or scale <= 0:
+                raise ValueError(f"{manifest_path}: rating_sources[{source_id!r}] has invalid scale {scale!r}")
+            if source_id in declared:
+                raise ValueError(f"{manifest_path}: duplicate rating_sources id {source_id!r}")
+            declared[source_id] = ManifestSource(
+                id=source_id,
+                name=name,
+                scale=float(scale),
+                percent=percent,
+            )
+        return declared
+    raise ValueError(f"{manifest_path}: no metadata_provider.v1 capability found")
+
+
+def _build_tier_rule(manifest_path: Path, src: ManifestSource, tier_kind: str) -> dict[str, object]:
+    if tier_kind == "rt":
+        if not src.percent or src.scale != 100:
+            raise ValueError(
+                f"{manifest_path}: rating_sources[{src.id!r}] must use percent=true and scale=100"
+            )
+        return {"percent": True, "max": 100, "tiers": [[60, "fresh"], [0, "rotten"]]}
+    if tier_kind == "mc":
+        if src.percent:
+            raise ValueError(
+                f"{manifest_path}: rating_sources[{src.id!r}] must not use percent=true"
+            )
+        max_val = int(src.scale) if src.scale == int(src.scale) else src.scale
+        return {
+            "percent": False,
+            "max": max_val,
+            "tiers": [
+                [round(src.scale * 0.61, 4), "high"],
+                [round(src.scale * 0.40, 4), "mid"],
+                [0, "low"],
+            ],
+        }
+    raise ValueError(f"unknown tier_kind {tier_kind!r} for {src.id!r}")
+
+
+def resolve_marks(
+    manifest_path: Path = DEFAULT_MANIFEST,
+) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, object]]]:
+    """Return (mark_name -> source_id, labelled_source_id -> suffix_text, source_id -> tier_rule).
+
+    Validates that every declared Rating Source in manifest.json is explicitly
+    handled (in SOURCE_SPECS or TEXT_ONLY_SOURCES), no stale mappings or
+    duplicate display names exist, labelled sources keep their brand prefix,
+    and tiered sources declare valid scales and percent flags.
+    """
+    declared = _load_manifest_rating_sources(manifest_path)
+
+    expected_declared = (set(SOURCE_SPECS) - set(BUILTIN_MARKS)) | TEXT_ONLY_SOURCES
+    unknown = sorted(set(declared) - expected_declared)
+    if unknown:
+        raise ValueError(
+            f"{manifest_path}: rating_sources declares unmapped IDs {unknown}; "
+            "add each to SOURCE_SPECS or TEXT_ONLY_SOURCES"
+        )
+    missing = sorted(expected_declared - set(declared))
+    if missing:
+        raise ValueError(
+            f"{manifest_path}: build.py maps rating_sources IDs absent from manifest: {missing}"
+        )
+
+    marks: dict[str, str] = {}
+    suffixes: dict[str, str] = {}
+    tier_rules: dict[str, dict[str, object]] = {}
+    seen_names: dict[str, str] = {}
+
+    for source_id, mark_name in BUILTIN_MARKS.items():
+        seen_names[mark_name] = source_id
+        marks[mark_name] = source_id
+
+    for source_id, src in declared.items():
+        if src.name in seen_names:
+            raise ValueError(
+                f"{manifest_path}: duplicate mark display name {src.name!r} "
+                f"(shared by {seen_names[src.name]!r} and {source_id!r})"
+            )
+        seen_names[src.name] = source_id
+
+        if source_id in TEXT_ONLY_SOURCES:
+            continue
+
+        spec = SOURCE_SPECS[source_id]
+        marks[src.name] = source_id
+
+        if spec.label_prefix is not None:
+            prefix = spec.label_prefix
+            if not src.name.startswith(prefix) or len(src.name) <= len(prefix):
+                raise ValueError(
+                    f"{manifest_path}: rating_sources[{source_id!r}] has name {src.name!r}, "
+                    f"expected it to start with logo prefix {prefix!r} followed by a suffix"
+                )
+            suffix = src.name[len(prefix):].strip()
+            if not suffix:
+                raise ValueError(
+                    f"{manifest_path}: rating_sources[{source_id!r}] has blank suffix after {prefix!r}"
+                )
+            suffixes[source_id] = suffix
+
+        if spec.tier_kind is not None:
+            tier_rules[source_id] = _build_tier_rule(manifest_path, src, spec.tier_kind)
+
+    return marks, suffixes, tier_rules
+
+
+def _strip_metadata_and_ws(elem: ET.Element) -> None:
+    """Remove <metadata> children and collapse insignificant XML indentation."""
+    for child in list(elem):
+        if _local_tag(child.tag) == "metadata":
+            elem.remove(child)
+        else:
+            _strip_metadata_and_ws(child)
+    if _local_tag(elem.tag) == "style":
+        if elem.text:
+            elem.text = re.sub(r"\s+", " ", elem.text).strip()
+    elif elem.text is not None and not elem.text.strip():
+        elem.text = None
+    if elem.tail is not None and not elem.tail.strip():
+        elem.tail = None
+
+
+def _prepare_svg(logos_dir: Path, asset: LogoAsset) -> str:
+    """Load an upstream SVG, apply its optional transform, and return a data URI."""
+    root = ET.parse(Path(logos_dir) / asset.filename).getroot()
+    _strip_metadata_and_ws(root)
+
+    # Let CSS control rendered size via the tight viewBox.
+    for attr in ("width", "height", "version", "id", "data-name", "class", "style", "aria-hidden", "role", "data-testid", "type"):
+        root.attrib.pop(attr, None)
+    vb = " ".join(_fmt_num(v) for v in asset.viewbox)
+    root.set("viewBox", vb)
+    root.set("preserveAspectRatio", "xMidYMid meet")
+
+    if asset.transform is not None:
+        asset.transform(root, asset)
+
+    svg_text = ET.tostring(root, encoding="unicode", method="xml")
+    svg_text = re.sub(r">\s+<", "><", svg_text).strip()
+    if "'" not in svg_text:
+        svg_text = svg_text.replace('"', "'")
+    encoded = urllib.parse.quote(svg_text, safe=_SVG_SAFE_CHARS)
+    return f"data:image/svg+xml,{encoded}"
+
+
+def _css_string_literal(text: str) -> str:
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
+    uris = {key: _prepare_svg(logos_dir, asset) for key, asset in LOGO_ASSETS.items()}
+    ratios = {key: _fmt_num(asset.aspect_ratio) for key, asset in LOGO_ASSETS.items()}
+
+    wordmark_md, wordmark_sm = WORDMARK_HEIGHTS
+    icon_md, icon_sm = ICON_HEIGHTS
+
+    wordmark_ids = [sid for sid, spec in SOURCE_SPECS.items() if spec.wordmark]
+    labelled_specs = [(sid, spec) for sid, spec in SOURCE_SPECS.items() if spec.label_prefix is not None]
+    badge_specs = [(sid, spec) for sid, spec in SOURCE_SPECS.items() if spec.badge_radius is not None]
+
+    def _label_sel(sid: str, spec: SourceSpec, size_attr: str = "") -> str:
+        tier_guard = ":not([data-srl-tier])" if spec.label_only_without_tier else ""
+        return f'[data-srl-source="{sid}"]{size_attr}{tier_guard} > span:first-child::after'
+
+    blocks: list[str] = [
+        f"""[data-srl-source] > span:first-child {{
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  font-size: 0;
+  line-height: 0;
+  --srl-h: {icon_md};
+}}""",
+        f"""[data-srl-source][data-srl-size="sm"] > span:first-child {{
+  --srl-h: {icon_sm};
+}}""",
+        ",\n".join(f'[data-srl-source="{sid}"] > span:first-child' for sid in wordmark_ids)
+        + f" {{\n  --srl-h: {wordmark_md};\n}}",
+        ",\n".join(f'[data-srl-source="{sid}"][data-srl-size="sm"] > span:first-child' for sid in wordmark_ids)
+        + f" {{\n  --srl-h: {wordmark_sm};\n}}",
+        """[data-srl-source] > span:first-child::before {
+  content: "";
+  display: block;
+  flex-shrink: 0;
+  height: var(--srl-h);
+  width: calc(var(--srl-h) * var(--srl-ar, 1));
+  background: var(--srl-img) no-repeat center / contain;
+}""",
+    ]
+
+    if labelled_specs:
+        blocks.append(
+            ",\n".join(_label_sel(sid, spec) for sid, spec in labelled_specs)
+            + " {\n  margin-inline-start: 0.25rem;\n  font-size: 0.8125rem;\n  line-height: 1;\n  letter-spacing: -0.025em;\n}"
+        )
+        blocks.append(
+            ",\n".join(_label_sel(sid, spec, '[data-srl-size="sm"]') for sid, spec in labelled_specs)
+            + " {\n  font-size: 0.75rem;\n}"
+        )
+
+    # Group base logo rules by asset key so shared assets (e.g. rt_brand, metacritic) embed once.
+    by_logo: dict[str, list[str]] = {}
+    for sid, spec in SOURCE_SPECS.items():
+        by_logo.setdefault(spec.logo, []).append(sid)
+
+    for logo_key, sids in by_logo.items():
+        blocks.append(
+            ",\n".join(f'[data-srl-source="{sid}"] > span:first-child' for sid in sids)
+            + f' {{\n  --srl-ar: {ratios[logo_key]};\n  --srl-img: url("{uris[logo_key]}");\n}}'
+        )
+
+    for sid, spec in SOURCE_SPECS.items():
+        for tier, logo_key in spec.tier_logos:
+            blocks.append(
+                f'[data-srl-source="{sid}"][data-srl-tier="{tier}"] > span:first-child {{\n'
+                f'  --srl-ar: {ratios[logo_key]};\n'
+                f'  --srl-img: url("{uris[logo_key]}");\n}}'
+            )
+
+    for sid, spec in labelled_specs:
+        lit = _css_string_literal(suffixes[sid])
+        blocks.append(
+            f"{_label_sel(sid, spec)} {{\n  content: {lit};\n  content: {lit} / \"\";\n}}"
+        )
+
+    if badge_specs:
+        blocks.append(
+            ",\n".join(f'[data-srl-source="{sid}"][data-srl-tier] > span:last-child' for sid, _ in badge_specs)
+            + " {\n  padding: 0.08em 0.34em;\n  line-height: 1.15;\n  color: #141417;\n  text-shadow: none;\n  background-color: var(--srl-mc-bg);\n}"
+        )
+        for sid, spec in badge_specs:
+            blocks.append(
+                f'[data-srl-source="{sid}"][data-srl-tier] > span:last-child {{\n  border-radius: {spec.badge_radius};\n}}'
+            )
+        for tier, color in MC_TIER_COLORS:
+            blocks.append(f'[data-srl-tier="{tier}"] > span:last-child {{\n  --srl-mc-bg: {color};\n}}')
+
+    return "\n".join(blocks)
+
+
+def _render_runtime(
+    runtime_template_path: Path,
+    marks: dict[str, str],
+    tier_rules: dict[str, dict[str, object]],
+    css: str,
+) -> str:
+    template = Path(runtime_template_path).read_text(encoding="utf-8")
+    css_lines = json.dumps(css.splitlines(), ensure_ascii=True, indent=2)
+    indented_css_lines = css_lines.replace("\n", "\n    ")
+    replacements = {
+        "__MARKS_JSON__": json.dumps(marks, ensure_ascii=True, indent=2).replace("\n", "\n  "),
+        "__TIER_RULES_JSON__": json.dumps(tier_rules, ensure_ascii=True, indent=2).replace("\n", "\n  "),
+        "__CSS_LINES_JSON__": indented_css_lines,
+    }
+    for placeholder, value in replacements.items():
+        if placeholder not in template:
+            raise ValueError(f"{runtime_template_path}: missing placeholder {placeholder}")
+        template = template.replace(placeholder, value, 1)
+    return template
+
+
+def build_js(
+    manifest_path: Path = DEFAULT_MANIFEST,
+    logos_dir: Path = DEFAULT_LOGOS_DIR,
+    runtime_template_path: Path = DEFAULT_RUNTIME_TEMPLATE,
+) -> str:
+    """Render the complete self-contained extras/silo-rating-logos.js."""
+    marks, suffixes, tier_rules = resolve_marks(manifest_path)
+    css = _build_css(logos_dir, suffixes)
+    body = _render_runtime(runtime_template_path, marks, tier_rules, css)
+
+    header = f"""// ==UserScript==
+// @name         Silo Rating Logos (MDBList Ratings Plus)
+// @namespace    https://github.com/bulderi/silo-plugin-metadata-mdblist
+// @version      {SCRIPT_VERSION}
+// @description  Replace Silo rating source text marks with embedded SVG logos (zero network requests).
+// @match        https://silo.example.com/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+/*
+ * Rating logos for the Silo web app: IMDb, Letterboxd, Rotten Tomatoes
+ * (Tomatometer fresh/rotten and Popcornmeter upright/spilled), Metacritic
+ * (critics and users with score-tiered badges), MyAnimeList and MDBList.
+ * Generated by extras/build.py from extras/runtime.js; edit those files, not this one.
+ *
+ * Offline and self-contained: this script embeds every SVG as a
+ * data:image/svg+xml URI and makes zero network requests.
+ *
+ * Load it through your reverse proxy (<script defer src="...">) or as a
+ * browser userscript (Tampermonkey, Violentmonkey, Safari Userscripts); the
+ * README's "Rating logos" section shows how.
+ *
+ * How it works:
+ * - Watches Silo's RatingEntry spans with a MutationObserver without deleting,
+ *   replacing, or reparenting React-managed DOM nodes.
+ * - Stamps data-srl-source, data-srl-size, and score-derived data-srl-tier
+ *   attributes onto matched wrappers, clearing stale attributes when React
+ *   reuses a node for another source, score, or size.
+ * - Injects a <style> tag drawing each SVG on ::before while keeping the
+ *   original text node intact for React, screen readers, and copy-paste.
+ * - Leaves non-logo sources (such as Roger Ebert) and partial names (such as
+ *   "RT Top Critics") untouched in Silo's native typography.
+ */
+"""
+    return header + body
+
+
+def check_js(
+    js_path: Path = DEFAULT_OUTPUT_JS,
+    manifest_path: Path = DEFAULT_MANIFEST,
+    logos_dir: Path = DEFAULT_LOGOS_DIR,
+    runtime_template_path: Path = DEFAULT_RUNTIME_TEMPLATE,
+) -> None:
+    """Verify js_path matches the output built now from manifest.json, SVGs, and runtime.js."""
+    existing = Path(js_path).read_text(encoding="utf-8")
+    expected = build_js(
+        manifest_path=manifest_path,
+        logos_dir=logos_dir,
+        runtime_template_path=runtime_template_path,
+    )
+    if existing != expected:
+        raise ValueError(f"{js_path} differs from build.py output; run 'make logos'")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build or verify extras/silo-rating-logos.js.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify the committed JS matches manifest.json, extras/runtime.js, and extras/logos without writing.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.check:
+        try:
+            check_js()
+        except ValueError as err:
+            print(f"build.py: {err}", file=sys.stderr)
+            return 1
+        return 0
+
+    DEFAULT_OUTPUT_JS.write_text(build_js(), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

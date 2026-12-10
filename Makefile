@@ -20,11 +20,14 @@ clean:
 	rm -rf $(BINARY) dist
 
 logos:
-	PYTHONDONTWRITEBYTECODE=1 python3 extras/font/build.py
+	PYTHONDONTWRITEBYTECODE=1 python3 extras/build.py
 
 logos-check:
-	PYTHONDONTWRITEBYTECODE=1 python3 extras/font/build.py --check
-	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s extras/font -p 'test_*.py'
+	PYTHONDONTWRITEBYTECODE=1 python3 extras/build.py --check
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s extras -p 'test_*.py'
+	node --check extras/runtime.js
+	node --check extras/silo-rating-logos.js
+	node --test extras/test_runtime.mjs
 
 build-all:
 	@test -n "$(PLATFORMS)" || { echo "PLATFORMS is empty (is jq installed?)" >&2; exit 1; }

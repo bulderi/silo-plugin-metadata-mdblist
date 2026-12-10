@@ -70,8 +70,5 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Install fontTools and brotli
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-fonttools python3-brotli
-
-      - name: Verify rating logo font and CSS
+      - name: Verify rating logos script and tests
         run: make logos-check
