@@ -9,6 +9,22 @@ version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
 
+## 1.0.3 — 2026-12-10
+
+- Control fields (`error`, `response`, `type`) are now decoded strictly
+  before title fields, so an earlier mistyped data field cannot hide a
+  mistyped control field or an in-band quota error on a batch response.
+- String TMDB IDs in batch answers (including leading zeros or spaces) now
+  normalise through the same canonical rule as requests instead of falling
+  back to single-title lookups.
+- Batch chunking and halving now stop immediately on a rejected API key,
+  exhausted quota, cleared key, or expired batch budget, and a failed
+  single-lookup fallback inside a batch half no longer lowers the route's
+  batch limit.
+- The rating logo font builder now reads declared rating source names from
+  `manifest.json` and adds automated drift, shaping, and CSS freshness
+  checks.
+
 ## 1.0.2 — 2026-12-05
 
 - Letterboxd ratings now require MDBList's normalised `score` instead of
