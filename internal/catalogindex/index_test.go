@@ -1,4 +1,4 @@
-package catalogindex
+package catalogindex_test
 
 import (
 	"crypto/sha256"
@@ -6,13 +6,18 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/Silo-Server/silo-plugin-metadata-mdblist/internal/catalogindex"
 )
+
+var wantSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func readManifest(t *testing.T) []byte {
 	t.Helper()
@@ -71,7 +76,7 @@ type siloRepositoryIndex struct {
 func TestIndexDecodesTheWaySiloReadsIt(t *testing.T) {
 	manifestJSON := readManifest(t)
 	dist, tag := writeDist(t, manifestJSON)
-	data, err := Generate(Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist})
+	data, err := catalogindex.Generate(catalogindex.Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +150,7 @@ func TestGenerateAcceptsChecksumFormattingVariants(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	data, err := Generate(Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist})
+	data, err := catalogindex.Generate(catalogindex.Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist})
 	if err != nil {
 		t.Fatalf("Generate() rejected valid checksums.txt variant: %v", err)
 	}
@@ -154,7 +159,7 @@ func TestGenerateAcceptsChecksumFormattingVariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	for key, bin := range decoded.Plugins[0].Binaries {
-		if !sha256Pattern.MatchString(bin.Checksum) {
+		if !wantSHA256.MatchString(bin.Checksum) {
 			t.Errorf("%s checksum = %q, want lowercase 64-char hex", key, bin.Checksum)
 		}
 	}
@@ -188,19 +193,19 @@ func TestGenerateRefusesInvalidReleases(t *testing.T) {
 	manifestJSON := readManifest(t)
 	validSum := strings.Repeat("a", 64)
 
-	cases := map[string]func(t *testing.T, dist string, opts *Options){
-		"tag does not match the manifest": func(_ *testing.T, _ string, o *Options) { o.Tag = "v9.9.9" },
-		"binary does not match its checksum": func(t *testing.T, dist string, _ *Options) {
+	cases := map[string]func(t *testing.T, dist string, opts *catalogindex.Options){
+		"tag does not match the manifest": func(_ *testing.T, _ string, o *catalogindex.Options) { o.Tag = "v9.9.9" },
+		"binary does not match its checksum": func(t *testing.T, dist string, _ *catalogindex.Options) {
 			if err := os.WriteFile(filepath.Join(dist, "plugin-linux-amd64"), []byte("tampered"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		},
-		"binary missing": func(t *testing.T, dist string, _ *Options) {
+		"binary missing": func(t *testing.T, dist string, _ *catalogindex.Options) {
 			if err := os.Remove(filepath.Join(dist, "plugin-linux-arm64")); err != nil {
 				t.Fatal(err)
 			}
 		},
-		"platform missing from checksums.txt": func(t *testing.T, dist string, _ *Options) {
+		"platform missing from checksums.txt": func(t *testing.T, dist string, _ *catalogindex.Options) {
 			data, _ := os.ReadFile(filepath.Join(dist, "checksums.txt"))
 			var kept []string
 			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
@@ -213,49 +218,49 @@ func TestGenerateRefusesInvalidReleases(t *testing.T) {
 			}
 		},
 		// Silo marks a release whose bundle_url does not resolve as invalid.
-		"signature bundle missing": func(t *testing.T, dist string, _ *Options) {
+		"signature bundle missing": func(t *testing.T, dist string, _ *catalogindex.Options) {
 			if err := os.Remove(filepath.Join(dist, "plugin.sigstore.json")); err != nil {
 				t.Fatal(err)
 			}
 		},
-		"repository not owner/name": func(_ *testing.T, _ string, o *Options) { o.Repository = "bulderi/../other" },
-		"checksum line not hex": func(t *testing.T, dist string, _ *Options) {
+		"repository not owner/name": func(_ *testing.T, _ string, o *catalogindex.Options) { o.Repository = "bulderi/../other" },
+		"checksum line not hex": func(t *testing.T, dist string, _ *catalogindex.Options) {
 			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte("nothex  plugin-linux-amd64\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		},
-		"checksum line contains path separator": func(t *testing.T, dist string, _ *Options) {
+		"checksum line contains path separator": func(t *testing.T, dist string, _ *catalogindex.Options) {
 			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(validSum+"  dir/plugin-linux-amd64\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		},
-		"checksum line lists file twice": func(t *testing.T, dist string, _ *Options) {
+		"checksum line lists file twice": func(t *testing.T, dist string, _ *catalogindex.Options) {
 			dup := validSum + "  plugin-linux-amd64\n" + validSum + "  plugin-linux-amd64\n"
 			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(dup), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		},
-		"checksum line missing filename": func(t *testing.T, dist string, _ *Options) {
+		"checksum line missing filename": func(t *testing.T, dist string, _ *catalogindex.Options) {
 			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(validSum+"\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		},
-		"manifest declares platform twice": func(t *testing.T, _ string, o *Options) {
+		"manifest declares platform twice": func(t *testing.T, _ string, o *catalogindex.Options) {
 			o.ManifestJSON = mutateManifestPlatforms(t, manifestJSON, []map[string]string{
 				{"os": "linux", "arch": "amd64"},
 				{"os": "linux", "arch": "amd64"},
 			})
 		},
-		"manifest declares no platforms": func(t *testing.T, _ string, o *Options) {
+		"manifest declares no platforms": func(t *testing.T, _ string, o *catalogindex.Options) {
 			o.ManifestJSON = mutateManifestPlatforms(t, manifestJSON, nil)
 		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			dist, tag := writeDist(t, manifestJSON)
-			opts := Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist}
+			opts := catalogindex.Options{ManifestJSON: manifestJSON, Repository: "bulderi/silo-plugin-metadata-mdblist", Tag: tag, DistDir: dist}
 			mutate(t, dist, &opts)
-			if _, err := Generate(opts); err == nil {
+			if _, err := catalogindex.Generate(opts); err == nil {
 				t.Fatal("Generate accepted a release it should refuse")
 			}
 		})
@@ -305,7 +310,7 @@ func TestCommittedIndex(t *testing.T) {
 	}
 	for _, p := range entry.Manifest.GetSupportedPlatforms() {
 		bin, ok := entry.Binaries[p.GetOs()+"/"+p.GetArch()]
-		if !ok || bin.URL != base+"plugin-"+p.GetOs()+"-"+p.GetArch() || !sha256Pattern.MatchString(bin.Checksum) {
+		if !ok || bin.URL != base+"plugin-"+p.GetOs()+"-"+p.GetArch() || !wantSHA256.MatchString(bin.Checksum) {
 			t.Errorf("%s/%s: %+v", p.GetOs(), p.GetArch(), bin)
 		}
 	}

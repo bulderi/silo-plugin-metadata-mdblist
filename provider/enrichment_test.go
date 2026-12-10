@@ -1,4 +1,4 @@
-package provider
+package provider_test
 
 import (
 	"context"
@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"testing"
 	"testing/synctest"
+
+	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
 )
 
 // TestAudienceSourceSpellings pins every name MDBList has been seen to use for
@@ -19,11 +21,11 @@ func TestAudienceSourceSpellings(t *testing.T) {
 			t.Parallel()
 
 			body := ratingsBody(`[{"source":"` + source + `","value":85,"score":85}]`)
-			result := resultFromResponse(decodeResponse(t, body), "movie")
+			result := lookupBody(t, "movie", body)
 			if got, want := result.Ratings.RTAudience, float64(85); got != want {
 				t.Fatalf("RTAudience = %v, want %v", got, want)
 			}
-			if got, want := result.RatingSources[RatingSourceRTAudience], (RatingSource{Score: 85}); got != want {
+			if got, want := result.RatingSources[provider.RatingSourceRTAudience], (provider.RatingSource{Score: 85}); got != want {
 				t.Fatalf("RatingSources[rt_audience] = %+v, want %+v", got, want)
 			}
 		})
@@ -36,20 +38,20 @@ func TestAudienceSourceSpellings(t *testing.T) {
 func TestRatingSourcesPinnedToJawsFixture(t *testing.T) {
 	t.Parallel()
 
-	result := resultFromResponse(decodeResponse(t, jawsFixture(t)), "movie")
+	result := lookupBody(t, "movie", jawsFixture(t))
 
-	want := map[string]RatingSource{
-		RatingSourceIMDB:     {Score: 81, Votes: 673852},
-		RatingSourceRTCritic: {Score: 97, Votes: 102},
-		RatingSourceTMDB:     {Score: 76, Votes: 10114},
+	want := map[string]provider.RatingSource{
+		provider.RatingSourceIMDB:     {Score: 81, Votes: 673852},
+		provider.RatingSourceRTCritic: {Score: 97, Votes: 102},
+		provider.RatingSourceTMDB:     {Score: 76, Votes: 10114},
 		// Letterboxd's 4.0 stars, which MDBList reports as value 8 of 10.
-		RatingSourceLetterboxd: {Score: 80, Votes: 876082},
-		RatingSourceMetacritic: {Score: 87, Votes: 21},
+		provider.RatingSourceLetterboxd: {Score: 80, Votes: 876082},
+		provider.RatingSourceMetacritic: {Score: 87, Votes: 21},
 		// Roger Ebert's 4 of 4 stars; the fixture has no score, so the
 		// pinned scale converts the value.
-		RatingSourceRogerEbert: {Score: 100},
+		provider.RatingSourceRogerEbert: {Score: 100},
 		// The response's top-level aggregate.
-		RatingSourceMDBList: {Score: 86},
+		provider.RatingSourceMDBList: {Score: 86},
 	}
 	if !reflect.DeepEqual(result.RatingSources, want) {
 		t.Fatalf("RatingSources = %+v, want %+v", result.RatingSources, want)
@@ -62,8 +64,8 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 	tests := []struct {
 		name     string
 		ratings  string
-		want     map[string]RatingSource
-		wantFlat Ratings
+		want     map[string]provider.RatingSource
+		wantFlat provider.Ratings
 	}{
 		{
 			// Unpinned or shifted "value" scales (audience, letterboxd) count
@@ -76,14 +78,14 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 			name: "a pinned scale converts a value without a score",
 			ratings: `[{"source":"tomatoes","value":91,"score":null},{"source":"tmdb","value":72},{"source":"imdb","value":6.4},` +
 				`{"source":"metacritic","value":66},{"source":"rogerebert","value":3.5}]`,
-			want: map[string]RatingSource{
-				RatingSourceRTCritic:   {Score: 91},
-				RatingSourceTMDB:       {Score: 72},
-				RatingSourceIMDB:       {Score: 64},
-				RatingSourceMetacritic: {Score: 66},
-				RatingSourceRogerEbert: {Score: 87.5},
+			want: map[string]provider.RatingSource{
+				provider.RatingSourceRTCritic:   {Score: 91},
+				provider.RatingSourceTMDB:       {Score: 72},
+				provider.RatingSourceIMDB:       {Score: 64},
+				provider.RatingSourceMetacritic: {Score: 66},
+				provider.RatingSourceRogerEbert: {Score: 87.5},
 			},
-			wantFlat: Ratings{IMDB: 6.4, TMDB: 7.2, RTCritic: 91},
+			wantFlat: provider.Ratings{IMDB: 6.4, TMDB: 7.2, RTCritic: 91},
 		},
 		{
 			name: "a figure past the top of its scale is dropped rather than stored",
@@ -115,12 +117,12 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 				`{"source":"letterboxd","value":8,"score":80},` +
 				`{"source":"rogerebert","value":4,"score":100},` +
 				`{"source":"mal","value":8.4,"score":84}]`,
-			want: map[string]RatingSource{
-				RatingSourceMetacritic:     {Score: 87},
-				RatingSourceMetacriticUser: {Score: 79},
-				RatingSourceLetterboxd:     {Score: 80},
-				RatingSourceRogerEbert:     {Score: 100},
-				RatingSourceMyAnimeList:    {Score: 84},
+			want: map[string]provider.RatingSource{
+				provider.RatingSourceMetacritic:     {Score: 87},
+				provider.RatingSourceMetacriticUser: {Score: 79},
+				provider.RatingSourceLetterboxd:     {Score: 80},
+				provider.RatingSourceRogerEbert:     {Score: 100},
+				provider.RatingSourceMyAnimeList:    {Score: 84},
 			},
 		},
 	}
@@ -129,7 +131,7 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := resultFromResponse(decodeResponse(t, ratingsBody(tt.ratings)), "movie")
+			result := lookupBody(t, "movie", ratingsBody(tt.ratings))
 			if !reflect.DeepEqual(result.RatingSources, tt.want) {
 				t.Fatalf("RatingSources = %+v, want %+v", result.RatingSources, tt.want)
 			}
@@ -141,7 +143,7 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 }
 
 // TestGetMetadataMapsEveryRatingSource verifies rating-source normalization
-// through the public Client.GetMetadata seam.
+// through the public Client.GetMetadata seam using a TMDB External ID.
 func TestGetMetadataMapsEveryRatingSource(t *testing.T) {
 	t.Parallel()
 	fixture := jawsFixture(t)
@@ -149,7 +151,7 @@ func TestGetMetadataMapsEveryRatingSource(t *testing.T) {
 		transport := newStaticTransport(http.StatusOK, fixture)
 		client := transport.client("test-key")
 
-		result, err := client.GetMetadata(context.Background(), Request{
+		result, err := client.GetMetadata(context.Background(), provider.Request{
 			ExternalIDs: map[string]string{"tmdb": "578"},
 			ContentType: "movie",
 		})
@@ -157,11 +159,11 @@ func TestGetMetadataMapsEveryRatingSource(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetMetadata() returned error: %v", err)
 		}
-		wantFlat := Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97}
+		wantFlat := provider.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97}
 		if result.Ratings != wantFlat {
 			t.Fatalf("Ratings = %+v, want %+v", result.Ratings, wantFlat)
 		}
-		if got, want := result.RatingSources[RatingSourceLetterboxd], (RatingSource{Score: 80, Votes: 876082}); got != want {
+		if got, want := result.RatingSources[provider.RatingSourceLetterboxd], (provider.RatingSource{Score: 80, Votes: 876082}); got != want {
 			t.Fatalf("Letterboxd = %+v, want %+v", got, want)
 		}
 	})
@@ -170,7 +172,7 @@ func TestGetMetadataMapsEveryRatingSource(t *testing.T) {
 func TestFillFieldsForAMovie(t *testing.T) {
 	t.Parallel()
 
-	result := resultFromResponse(decodeResponse(t, jawsFixture(t)), "movie")
+	result := lookupBody(t, "movie", jawsFixture(t))
 
 	if got, want := result.Year, 1975; got != want {
 		t.Fatalf("Year = %d, want %d", got, want)
@@ -193,7 +195,7 @@ func TestFillFieldsForAShow(t *testing.T) {
 	t.Parallel()
 
 	body := `{"type":"show","year":2008,"released":"2008-01-20","runtime":2700,"status":"Ended","language":"EN","country":"us, gb"}`
-	result := resultFromResponse(decodeResponse(t, body), "show")
+	result := lookupBody(t, "series", body)
 
 	if got, want := result.FirstAirDate, "2008-01-20"; got != want {
 		t.Fatalf("FirstAirDate = %q, want %q", got, want)
@@ -216,7 +218,7 @@ func TestFillFieldsRejectMalformedValues(t *testing.T) {
 	t.Parallel()
 
 	body := `{"type":"movie","year":0,"released":"June 1975","runtime":-5,"language":"  "}`
-	result := resultFromResponse(decodeResponse(t, body), "movie")
+	result := lookupBody(t, "movie", body)
 
 	if result.Year != 0 || result.ReleaseDate != "" || result.Runtime != 0 || result.OriginalLanguage != "" {
 		t.Fatalf("malformed fields leaked through: %+v", result)
@@ -253,7 +255,7 @@ func TestGenresDecodeEitherShape(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := resultFromResponse(decodeResponse(t, tt.body), "movie")
+			result := lookupBody(t, "movie", tt.body)
 			if !reflect.DeepEqual(result.Genres, tt.wantGenres) {
 				t.Fatalf("Genres = %v, want %v", result.Genres, tt.wantGenres)
 			}

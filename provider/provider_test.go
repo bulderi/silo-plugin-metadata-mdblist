@@ -1,4 +1,4 @@
-package provider
+package provider_test
 
 import (
 	"context"
@@ -14,6 +14,16 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
+)
+
+// Documented timing contracts checked through Client.GetMetadata so accidental
+// drift in the implementation's internal constants breaks tests.
+const (
+	documentedBatchWindow   = 250 * time.Millisecond
+	documentedBatchLimitTTL = 24 * time.Hour
+	documentedMaxCooldown   = 25 * time.Hour
 )
 
 // jawsFixturePath is a real captured MDBList response. Every rating-scale
@@ -31,21 +41,35 @@ func jawsFixture(t *testing.T) string {
 	return string(data)
 }
 
-func decodeResponse(t *testing.T, body string) *mediaResponse {
-	t.Helper()
-
-	var decoded mediaResponse
-	if err := json.Unmarshal([]byte(body), &decoded); err != nil {
-		t.Fatalf("decode media response: %v", err)
-	}
-	return &decoded
-}
-
 // ratingsBody wraps a raw "ratings" array in an otherwise minimal response, so
 // the table cases below go through the same JSON decode as a live answer and
-// therefore exercise the nullable Value/Score pointers in types.go.
+// therefore exercise lenient media decoding and nullable rating fields.
 func ratingsBody(ratings string) string {
 	return `{"title":"Test","type":"movie","ratings":` + ratings + `}`
+}
+
+// lookupBody runs one Lookup through Client.GetMetadata against an in-memory
+// mock transport, ensuring every enrichment and rating test exercises JSON
+// decoding, type checks, and rating normalization across the public interface.
+func lookupBody(t *testing.T, contentType, body string) *provider.Result {
+	t.Helper()
+
+	var result *provider.Result
+	synctest.Test(t, func(t *testing.T) {
+		transport := newStaticTransport(http.StatusOK, body)
+		client := transport.client("test-key")
+
+		var err error
+		result, err = client.GetMetadata(context.Background(), provider.Request{
+			ExternalIDs: map[string]string{"imdb": "tt0073195"},
+			ContentType: contentType,
+		})
+		synctest.Wait()
+		if err != nil {
+			t.Fatalf("GetMetadata() returned error: %v", err)
+		}
+	})
+	return result
 }
 
 // recordedRequest is one HTTP request observed by the mock transport.
@@ -151,9 +175,9 @@ func (m *mockTransport) pathsAndKeys() (paths, keys []string) {
 	return paths, keys
 }
 
-func (m *mockTransport) client(apiKey string, opts ...Option) *Client {
-	allOpts := append([]Option{WithTransport(m)}, opts...)
-	client := NewClient(allOpts...)
+func (m *mockTransport) client(apiKey string, opts ...provider.Option) *provider.Client {
+	allOpts := append([]provider.Option{provider.WithTransport(m)}, opts...)
+	client := provider.NewClient(allOpts...)
 	client.SetAPIKey(apiKey)
 	return client
 }
@@ -177,13 +201,13 @@ func (m *mockTransport) client(apiKey string, opts ...Option) *Client {
 func TestRatingsPinnedToJawsFixture(t *testing.T) {
 	t.Parallel()
 
-	result := resultFromResponse(decodeResponse(t, jawsFixture(t)), "movie")
+	result := lookupBody(t, "movie", jawsFixture(t))
 
 	if result == nil {
-		t.Fatal("resultFromResponse() = nil, want a result for a decoded MDBList response")
+		t.Fatal("GetMetadata() = nil, want a result for a decoded MDBList response")
 	}
 
-	want := Ratings{
+	want := provider.Ratings{
 		IMDB:       8.1,
 		TMDB:       7.6,
 		RTCritic:   97,
@@ -200,44 +224,44 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 	tests := []struct {
 		name    string
 		ratings string
-		want    Ratings
+		want    provider.Ratings
 	}{
 		{
 			name:    "imdb value is native 0-10 and passes through",
 			ratings: `[{"source":"imdb","value":8.1,"score":81}]`,
-			want:    Ratings{IMDB: 8.1},
+			want:    provider.Ratings{IMDB: 8.1},
 		},
 		{
 			name:    "imdb without a value falls back to score divided by ten",
 			ratings: `[{"source":"imdb","value":null,"score":81}]`,
-			want:    Ratings{IMDB: 8.1},
+			want:    provider.Ratings{IMDB: 8.1},
 		},
 		{
 			name:    "tmdb value is a percentage and is divided by ten",
 			ratings: `[{"source":"tmdb","value":76,"score":76}]`,
-			want:    Ratings{TMDB: 7.6},
+			want:    provider.Ratings{TMDB: 7.6},
 		},
 		{
 			name:    "tmdb without a value falls back to score divided by ten",
 			ratings: `[{"source":"tmdb","value":null,"score":76}]`,
-			want:    Ratings{TMDB: 7.6},
+			want:    provider.Ratings{TMDB: 7.6},
 		},
 		{
 			name:    "tomatoes is the rotten tomatoes critic score out of 100",
 			ratings: `[{"source":"tomatoes","value":97,"score":97}]`,
-			want:    Ratings{RTCritic: 97},
+			want:    provider.Ratings{RTCritic: 97},
 		},
 		{
 			name:    "audience is the rotten tomatoes audience score out of 100",
 			ratings: `[{"source":"audience","value":89,"score":89}]`,
-			want:    Ratings{RTAudience: 89},
+			want:    provider.Ratings{RTAudience: 89},
 		},
 		{
 			// The score-only path for the 0-100 columns, matching the cases
 			// above that cover it for imdb and tmdb.
 			name:    "rotten tomatoes scores fall back to score when value is null",
 			ratings: `[{"source":"tomatoes","value":null,"score":97},{"source":"audience","value":null,"score":89}]`,
-			want:    Ratings{RTCritic: 97, RTAudience: 89},
+			want:    provider.Ratings{RTCritic: 97, RTAudience: 89},
 		},
 		{
 			// No captured MDBList response contains an "audience" entry, so
@@ -248,19 +272,19 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 			// fixture and may fall back to value.
 			name:    "an audience entry with no score is skipped rather than guessed",
 			ratings: `[{"source":"audience","value":4.5}]`,
-			want:    Ratings{},
+			want:    provider.Ratings{},
 		},
 		{
 			// rating_rt_critic and rating_rt_audience are integer columns, so a
 			// fractional percentage is rounded rather than truncated.
 			name:    "fractional rotten tomatoes scores round to the nearest whole percent",
 			ratings: `[{"source":"tomatoes","value":96.5,"score":96.5},{"source":"audience","value":88.4,"score":88.4}]`,
-			want:    Ratings{RTCritic: 97, RTAudience: 88},
+			want:    provider.Ratings{RTCritic: 97, RTAudience: 88},
 		},
 		{
 			name:    "source names are matched case and whitespace insensitively",
 			ratings: `[{"source":" IMDb ","value":8.1,"score":81},{"source":"TMDB","value":76,"score":76}]`,
-			want:    Ratings{IMDB: 8.1, TMDB: 7.6},
+			want:    provider.Ratings{IMDB: 8.1, TMDB: 7.6},
 		},
 		{
 			// Silo has no column for these, and the host drops any ratings key
@@ -272,12 +296,12 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 				`{"source":"letterboxd","value":8,"score":80},` +
 				`{"source":"rogerebert","value":4,"score":null},` +
 				`{"source":"myanimelist","value":null,"score":null}]`,
-			want: Ratings{},
+			want: provider.Ratings{},
 		},
 		{
 			name:    "all four columns fill from one response",
 			ratings: `[{"source":"imdb","value":8.1,"score":81},{"source":"tmdb","value":76,"score":76},{"source":"tomatoes","value":97,"score":97},{"source":"audience","value":90,"score":90}]`,
-			want:    Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97, RTAudience: 90},
+			want:    provider.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97, RTAudience: 90},
 		},
 	}
 
@@ -285,7 +309,7 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := resultFromResponse(decodeResponse(t, ratingsBody(tt.ratings)), "movie")
+			result := lookupBody(t, "movie", ratingsBody(tt.ratings))
 			if result.Ratings != tt.want {
 				t.Fatalf("Ratings = %+v, want %+v", result.Ratings, tt.want)
 			}
@@ -302,17 +326,17 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 	tests := []struct {
 		name    string
 		ratings string
-		want    Ratings
+		want    provider.Ratings
 	}{
 		{
 			name:    "null value and null score",
 			ratings: `[{"source":"imdb","value":null,"score":null},{"source":"tmdb","value":null,"score":null},{"source":"tomatoes","value":null,"score":null},{"source":"audience","value":null,"score":null}]`,
-			want:    Ratings{},
+			want:    provider.Ratings{},
 		},
 		{
 			name:    "value and score fields absent altogether",
 			ratings: `[{"source":"imdb"},{"source":"tmdb"},{"source":"tomatoes"},{"source":"audience"}]`,
-			want:    Ratings{},
+			want:    provider.Ratings{},
 		},
 		{
 			// Zero is the absent sentinel at every layer, host side included,
@@ -321,24 +345,24 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 			// emitting a bare 0 would be dropped by the host's merge anyway.
 			name:    "explicit zeros are treated as unrated",
 			ratings: `[{"source":"imdb","value":0,"score":0},{"source":"tomatoes","value":0,"score":0}]`,
-			want:    Ratings{},
+			want:    provider.Ratings{},
 		},
 		{
 			name:    "an empty ratings array yields no ratings",
 			ratings: `[]`,
-			want:    Ratings{},
+			want:    provider.Ratings{},
 		},
 		{
 			// A duplicate, unrated entry for a source must not clobber the
 			// rating an earlier entry already supplied.
 			name:    "a later unrated entry does not overwrite an earlier rating",
 			ratings: `[{"source":"imdb","value":8.1,"score":81},{"source":"imdb","value":null,"score":null}]`,
-			want:    Ratings{IMDB: 8.1},
+			want:    provider.Ratings{IMDB: 8.1},
 		},
 		{
 			name:    "an entry with no source is ignored",
 			ratings: `[{"source":"","value":8.1,"score":81}]`,
-			want:    Ratings{},
+			want:    provider.Ratings{},
 		},
 	}
 
@@ -346,7 +370,7 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := resultFromResponse(decodeResponse(t, ratingsBody(tt.ratings)), "movie")
+			result := lookupBody(t, "movie", ratingsBody(tt.ratings))
 			if result.Ratings != tt.want {
 				t.Fatalf("Ratings = %+v, want %+v", result.Ratings, tt.want)
 			}
@@ -357,14 +381,14 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 func TestCertificationAndAdvisoryAge(t *testing.T) {
 	t.Parallel()
 
-	fixture := resultFromResponse(decodeResponse(t, jawsFixture(t)), "movie")
+	fixture := lookupBody(t, "movie", jawsFixture(t))
 	if got, want := fixture.ContentRating, "PG"; got != want {
 		t.Fatalf("fixture ContentRating = %q, want %q", got, want)
 	}
 	if got, want := fixture.AdvisoryAge, 13; got != want {
 		t.Fatalf("fixture AdvisoryAge = %d, want %d", got, want)
 	}
-	if got, want := fixture.AdvisorySource, AdvisorySourceCommonSense; got != want {
+	if got, want := fixture.AdvisorySource, provider.AdvisorySourceCommonSense; got != want {
 		t.Fatalf("fixture AdvisorySource = %q, want %q", got, want)
 	}
 
@@ -380,14 +404,14 @@ func TestCertificationAndAdvisoryAge(t *testing.T) {
 			body:              `{"certification":"PG-13","commonsense":false,"age_rating":13}`,
 			wantContentRating: "PG-13",
 			wantAge:           13,
-			wantSource:        AdvisorySourceMDBList,
+			wantSource:        provider.AdvisorySourceMDBList,
 		},
 		{
 			name:              "certification is trimmed",
 			body:              `{"certification":"  R  ","commonsense":true,"age_rating":17}`,
 			wantContentRating: "R",
 			wantAge:           17,
-			wantSource:        AdvisorySourceCommonSense,
+			wantSource:        provider.AdvisorySourceCommonSense,
 		},
 		{
 			name:              "a null age rating leaves no advisory at all",
@@ -408,7 +432,7 @@ func TestCertificationAndAdvisoryAge(t *testing.T) {
 			body:              `{"age_rating":13,"commonsense":true}`,
 			wantContentRating: "",
 			wantAge:           13,
-			wantSource:        AdvisorySourceCommonSense,
+			wantSource:        provider.AdvisorySourceCommonSense,
 		},
 	}
 
@@ -416,7 +440,7 @@ func TestCertificationAndAdvisoryAge(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := resultFromResponse(decodeResponse(t, tt.body), "movie")
+			result := lookupBody(t, "movie", tt.body)
 			if got := result.ContentRating; got != tt.wantContentRating {
 				t.Fatalf("ContentRating = %q, want %q", got, tt.wantContentRating)
 			}
@@ -438,39 +462,39 @@ func TestResponseTypeMismatchYieldsNothing(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name      string
-		mediaType string
-		body      string
-		wantNil   bool
+		name        string
+		contentType string
+		body        string
+		wantNil     bool
 	}{
 		{
-			name:      "a show body on the movie route",
-			mediaType: "movie",
-			body:      `{"type":"show","certification":"TV-MA","ratings":[{"source":"tomatoes","value":96,"score":96}]}`,
-			wantNil:   true,
+			name:        "a show body on the movie route",
+			contentType: "movie",
+			body:        `{"type":"show","certification":"TV-MA","ratings":[{"source":"tomatoes","value":96,"score":96}]}`,
+			wantNil:     true,
 		},
 		{
-			name:      "a movie body on the show route",
-			mediaType: "show",
-			body:      `{"type":"movie","certification":"PG","ratings":[{"source":"imdb","value":8.1,"score":81}]}`,
-			wantNil:   true,
+			name:        "a movie body on the show route",
+			contentType: "series",
+			body:        `{"type":"movie","certification":"PG","ratings":[{"source":"imdb","value":8.1,"score":81}]}`,
+			wantNil:     true,
 		},
 		{
-			name:      "matching types are mapped",
-			mediaType: "show",
-			body:      `{"type":"show","certification":"TV-MA"}`,
+			name:        "matching types are mapped",
+			contentType: "series",
+			body:        `{"type":"show","certification":"TV-MA"}`,
 		},
 		{
-			name:      "type case and whitespace are normalised",
-			mediaType: "movie",
-			body:      `{"type":"  Movie ","certification":"PG"}`,
+			name:        "type case and whitespace are normalised",
+			contentType: "movie",
+			body:        `{"type":"  Movie ","certification":"PG"}`,
 		},
 		{
 			// MDBList omits "type" on some records; that is not evidence of a
 			// mismatch, so the body is still mapped.
-			name:      "an absent type is not a mismatch",
-			mediaType: "movie",
-			body:      `{"certification":"PG"}`,
+			name:        "an absent type is not a mismatch",
+			contentType: "movie",
+			body:        `{"certification":"PG"}`,
 		},
 	}
 
@@ -478,15 +502,15 @@ func TestResponseTypeMismatchYieldsNothing(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := resultFromResponse(decodeResponse(t, tt.body), tt.mediaType)
+			result := lookupBody(t, tt.contentType, tt.body)
 			if tt.wantNil {
 				if result != nil {
-					t.Fatalf("resultFromResponse() = %+v, want nil", result)
+					t.Fatalf("GetMetadata() = %+v, want nil", result)
 				}
 				return
 			}
 			if result == nil {
-				t.Fatal("resultFromResponse() = nil, want a result")
+				t.Fatal("GetMetadata() = nil, want a result")
 			}
 		})
 	}
@@ -520,7 +544,7 @@ func TestGetMetadataWithoutUsableIDMakesNoRequest(t *testing.T) {
 			transport := newStaticTransport(http.StatusOK, jawsFixture(t))
 			client := transport.client("test-key")
 
-			result, err := client.GetMetadata(context.Background(), Request{
+			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: tt.externalIDs,
 				ContentType: "movie",
 			})
@@ -550,7 +574,7 @@ func TestGetMetadataUnsupportedItemType(t *testing.T) {
 			transport := newStaticTransport(http.StatusOK, jawsFixture(t))
 			client := transport.client("test-key")
 
-			result, err := client.GetMetadata(context.Background(), Request{
+			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0073195"},
 				ContentType: itemType,
 			})
@@ -670,7 +694,7 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 				transport := newStaticTransport(http.StatusOK, body)
 				client := transport.client("test-key")
 
-				result, err := client.GetMetadata(context.Background(), Request{
+				result, err := client.GetMetadata(context.Background(), provider.Request{
 					ExternalIDs: tt.externalIDs,
 					ContentType: tt.itemType,
 				})
@@ -708,11 +732,11 @@ func TestGetMetadataWithoutAPIKeyMakesNoRequest(t *testing.T) {
 			transport := newStaticTransport(http.StatusOK, fixture)
 			client := transport.client(apiKey)
 
-			result, err := client.GetMetadata(context.Background(), Request{
+			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0073195"},
 				ContentType: "movie",
 			})
-			if !errors.Is(err, ErrNotConfigured) {
+			if !errors.Is(err, provider.ErrNotConfigured) {
 				t.Fatalf("GetMetadata() error = %v, want ErrNotConfigured", err)
 			}
 			if result != nil {
@@ -740,27 +764,27 @@ func TestGetMetadataReportsWhyMDBListCannotAnswer(t *testing.T) {
 		wantErr      error
 		wantRequests int
 	}{
-		{name: "no api key configured", apiKey: "", status: http.StatusOK, body: `{"title":"Jaws"}`, wantErr: ErrNotConfigured, wantRequests: 0},
-		{name: "unauthorized", apiKey: "bad", status: http.StatusUnauthorized, body: `{"error":"Invalid API key"}`, wantErr: ErrKeyRejected, wantRequests: 1},
-		{name: "forbidden", apiKey: "bad", status: http.StatusForbidden, body: ``, wantErr: ErrKeyRejected, wantRequests: 1},
+		{name: "no api key configured", apiKey: "", status: http.StatusOK, body: `{"title":"Jaws"}`, wantErr: provider.ErrNotConfigured, wantRequests: 0},
+		{name: "unauthorized", apiKey: "bad", status: http.StatusUnauthorized, body: `{"error":"Invalid API key"}`, wantErr: provider.ErrKeyRejected, wantRequests: 1},
+		{name: "forbidden", apiKey: "bad", status: http.StatusForbidden, body: ``, wantErr: provider.ErrKeyRejected, wantRequests: 1},
 		{name: "not found", apiKey: "k", status: http.StatusNotFound, body: `{"error":"not found"}`, wantRequests: 1},
-		{name: "refused title 422", apiKey: "k", status: http.StatusUnprocessableEntity, body: `{"error":"bad id"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "rate limited", apiKey: "k", status: http.StatusTooManyRequests, body: `{"error":"limit"}`, wantErr: ErrQuotaExhausted, wantRequests: 1},
-		{name: "server error 500", apiKey: "k", status: http.StatusInternalServerError, body: ``, wantErr: ErrUnavailable, wantRequests: 1},
-		{name: "server error 503", apiKey: "k", status: http.StatusServiceUnavailable, body: ``, wantErr: ErrUnavailable, wantRequests: 1},
-		{name: "unreachable host", apiKey: "k", transportErr: errors.New("dial tcp: connection refused"), wantErr: ErrUnavailable, wantRequests: 1},
-		{name: "quota exhausted behind a 200", apiKey: "k", status: http.StatusOK, body: `{"error":"API request limit reached","response":false}`, wantErr: ErrQuotaExhausted, wantRequests: 1},
-		{name: "title error behind a 200", apiKey: "k", status: http.StatusOK, body: `{"error":"Something went wrong"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "refused title 422", apiKey: "k", status: http.StatusUnprocessableEntity, body: `{"error":"bad id"}`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "rate limited", apiKey: "k", status: http.StatusTooManyRequests, body: `{"error":"limit"}`, wantErr: provider.ErrQuotaExhausted, wantRequests: 1},
+		{name: "server error 500", apiKey: "k", status: http.StatusInternalServerError, body: ``, wantErr: provider.ErrUnavailable, wantRequests: 1},
+		{name: "server error 503", apiKey: "k", status: http.StatusServiceUnavailable, body: ``, wantErr: provider.ErrUnavailable, wantRequests: 1},
+		{name: "unreachable host", apiKey: "k", transportErr: errors.New("dial tcp: connection refused"), wantErr: provider.ErrUnavailable, wantRequests: 1},
+		{name: "quota exhausted behind a 200", apiKey: "k", status: http.StatusOK, body: `{"error":"API request limit reached","response":false}`, wantErr: provider.ErrQuotaExhausted, wantRequests: 1},
+		{name: "title error behind a 200", apiKey: "k", status: http.StatusOK, body: `{"error":"Something went wrong"}`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
 		{name: "explicit response false", apiKey: "k", status: http.StatusOK, body: `{"response":false}`, wantRequests: 1},
-		{name: "truncated json", apiKey: "k", status: http.StatusOK, body: `{"ratings":[`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "an html error page instead of json", apiKey: "k", status: http.StatusOK, body: `<html><body>nope</body></html>`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "a non-object json body", apiKey: "k", status: http.StatusOK, body: `[]`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "mistyped error control field", apiKey: "k", status: http.StatusOK, body: `{"error":{"message":"limit"}}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "mistyped response control field", apiKey: "k", status: http.StatusOK, body: `{"response":"False"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "mistyped type control field", apiKey: "k", status: http.StatusOK, body: `{"type":123,"ratings":[{"source":"imdb","value":8.1}]}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "mistyped data field before mistyped error control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","error":{"message":"limit"}}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "mistyped data field before mistyped response control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","response":"False"}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
-		{name: "mistyped data field before mistyped type control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","type":123,"ratings":[{"source":"imdb","value":8.1}]}`, wantErr: ErrUnusableAnswer, wantRequests: 1},
+		{name: "truncated json", apiKey: "k", status: http.StatusOK, body: `{"ratings":[`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "an html error page instead of json", apiKey: "k", status: http.StatusOK, body: `<html><body>nope</body></html>`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "a non-object json body", apiKey: "k", status: http.StatusOK, body: `[]`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped error control field", apiKey: "k", status: http.StatusOK, body: `{"error":{"message":"limit"}}`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped response control field", apiKey: "k", status: http.StatusOK, body: `{"response":"False"}`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped type control field", apiKey: "k", status: http.StatusOK, body: `{"type":123,"ratings":[{"source":"imdb","value":8.1}]}`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped data field before mistyped error control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","error":{"message":"limit"}}`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped data field before mistyped response control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","response":"False"}`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
+		{name: "mistyped data field before mistyped type control field", apiKey: "k", status: http.StatusOK, body: `{"year":"1975","type":123,"ratings":[{"source":"imdb","value":8.1}]}`, wantErr: provider.ErrUnusableAnswer, wantRequests: 1},
 	}
 
 	for _, tt := range tests {
@@ -772,7 +796,7 @@ func TestGetMetadataReportsWhyMDBListCannotAnswer(t *testing.T) {
 				})
 				client := transport.client(tt.apiKey)
 
-				result, err := client.GetMetadata(context.Background(), Request{
+				result, err := client.GetMetadata(context.Background(), provider.Request{
 					ExternalIDs: map[string]string{"imdb": "tt0073195"},
 					ContentType: "movie",
 				})
@@ -802,7 +826,7 @@ func TestGetMetadataKeepsATitleWithAMistypedField(t *testing.T) {
 		transport := newStaticTransport(http.StatusOK, `{"type":"movie","year":"1975","ratings":[{"source":"imdb","value":8.1}]}`)
 		client := transport.client("test-key")
 
-		result, err := client.GetMetadata(context.Background(), Request{
+		result, err := client.GetMetadata(context.Background(), provider.Request{
 			ExternalIDs: map[string]string{"imdb": "tt0073195"},
 			ContentType: "movie",
 		})
@@ -830,7 +854,7 @@ func TestGetMetadataPropagatesContextError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	result, err := client.GetMetadata(ctx, Request{
+	result, err := client.GetMetadata(ctx, provider.Request{
 		ExternalIDs: map[string]string{"imdb": "tt0073195"},
 		ContentType: "movie",
 	})

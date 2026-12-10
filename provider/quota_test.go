@@ -1,4 +1,4 @@
-package provider
+package provider_test
 
 import (
 	"context"
@@ -10,18 +10,20 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
 )
 
 // lookupOne looks up Jaws by IMDb ID. A spent quota is an expected answer in
 // these tests and comes back as a nil result; any other error fails the test.
-func lookupOne(t *testing.T, client *Client) *Result {
+func lookupOne(t *testing.T, client *provider.Client) *provider.Result {
 	t.Helper()
-	result, err := client.GetMetadata(context.Background(), Request{
+	result, err := client.GetMetadata(context.Background(), provider.Request{
 		ExternalIDs: map[string]string{"imdb": "tt0073195"},
 		ContentType: "movie",
 	})
 	synctest.Wait()
-	if err != nil && !errors.Is(err, ErrQuotaExhausted) {
+	if err != nil && !errors.Is(err, provider.ErrQuotaExhausted) {
 		t.Fatalf("GetMetadata() returned error: %v", err)
 	}
 	return result
@@ -51,12 +53,12 @@ func TestQuota429PausesUntilRetryAfter(t *testing.T) {
 		client := transport.client("test-key")
 
 		for i := range 4 {
-			result, err := client.GetMetadata(context.Background(), Request{
+			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0073195"},
 				ContentType: "movie",
 			})
 			synctest.Wait()
-			if result != nil || !errors.Is(err, ErrQuotaExhausted) {
+			if result != nil || !errors.Is(err, provider.ErrQuotaExhausted) {
 				t.Fatalf("lookup %d = (%+v, %v), want ErrQuotaExhausted", i, result, err)
 			}
 		}
@@ -187,18 +189,18 @@ func TestPauseIsCappedAgainstBogusHeaders(t *testing.T) {
 
 		lookupOne(t, client)
 
-		// Still paused just before maxCooldown.
-		time.Sleep(maxCooldown - time.Minute)
+		// Still paused just before the 25-hour cap.
+		time.Sleep(documentedMaxCooldown - time.Minute)
 		lookupOne(t, client)
 		if got := len(transport.seen()); got != 1 {
 			t.Fatalf("made %d requests before cap expired, want 1", got)
 		}
 
-		// Resumes once maxCooldown passes, ignoring the 3-year Retry-After.
+		// Resumes once the 25-hour cap passes, ignoring the 3-year Retry-After.
 		time.Sleep(2 * time.Minute)
 		lookupOne(t, client)
 		if got := len(transport.seen()); got != 2 {
-			t.Fatalf("made %d requests after maxCooldown, want 2", got)
+			t.Fatalf("made %d requests after max cooldown, want 2", got)
 		}
 	})
 }
@@ -211,12 +213,12 @@ func TestTransportErrorRedactsAPIKey(t *testing.T) {
 		})
 		client := transport.client("super-secret-key")
 
-		_, err := client.GetMetadata(context.Background(), Request{
+		_, err := client.GetMetadata(context.Background(), provider.Request{
 			ExternalIDs: map[string]string{"imdb": "tt0073195"},
 			ContentType: "movie",
 		})
 		synctest.Wait()
-		if !errors.Is(err, ErrUnavailable) {
+		if !errors.Is(err, provider.ErrUnavailable) {
 			t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
 		}
 		if strings.Contains(err.Error(), "super-secret-key") {
@@ -228,18 +230,37 @@ func TestTransportErrorRedactsAPIKey(t *testing.T) {
 	})
 }
 
-func TestRedactStripsEveryAPIKey(t *testing.T) {
+// TestTransportErrorRedactsEveryEmbeddedAPIKey ensures multiple apikey query
+// parameters in a single transport error (such as a redirect chain) are all
+// redacted through Client.GetMetadata.
+func TestTransportErrorRedactsEveryEmbeddedAPIKey(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{
+				err: errors.New(`redirect from 'https://api.mdblist.com/a?apikey=secret1&foo=bar' to 'https://other.example/b?apikey=secret2'`),
+			}
+		})
+		client := transport.client("secret0")
 
-	input := `Get "https://api.mdblist.com/a?apikey=secret1&foo=bar": redirect to 'https://other.example/b?apikey=secret2'`
-	got := redact(input)
-	if strings.Contains(got, "secret1") || strings.Contains(got, "secret2") {
-		t.Fatalf("redact() leaked a key: %s", got)
-	}
-	want := `Get "https://api.mdblist.com/a?apikey=REDACTED&foo=bar": redirect to 'https://other.example/b?apikey=REDACTED'`
-	if got != want {
-		t.Fatalf("redact() = %q, want %q", got, want)
-	}
+		_, err := client.GetMetadata(context.Background(), provider.Request{
+			ExternalIDs: map[string]string{"imdb": "tt0073195"},
+			ContentType: "movie",
+		})
+		synctest.Wait()
+		if !errors.Is(err, provider.ErrUnavailable) {
+			t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
+		}
+		msg := err.Error()
+		for _, secret := range []string{"secret0", "secret1", "secret2"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("error leaked %q: %s", secret, msg)
+			}
+		}
+		if got := strings.Count(msg, "apikey=REDACTED"); got < 3 {
+			t.Fatalf("error redacted %d key(s), want at least 3: %s", got, msg)
+		}
+	})
 }
 
 func TestRedirectPolicyKeepsRequestsOnMDBList(t *testing.T) {
@@ -256,12 +277,12 @@ func TestRedirectPolicyKeepsRequestsOnMDBList(t *testing.T) {
 			})
 			client := transport.client("super-secret-key")
 
-			result, err := client.GetMetadata(context.Background(), Request{
+			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0073195"},
 				ContentType: "movie",
 			})
 			synctest.Wait()
-			if result != nil || !errors.Is(err, ErrUnavailable) {
+			if result != nil || !errors.Is(err, provider.ErrUnavailable) {
 				t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrUnavailable)", result, err)
 			}
 			if strings.Contains(err.Error(), "super-secret-key") {
@@ -284,10 +305,10 @@ func TestRedirectPolicyKeepsRequestsOnMDBList(t *testing.T) {
 			})
 			client := transport.client("super-secret-key")
 
-			if _, err := client.GetMetadata(context.Background(), Request{
+			if _, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0073195"},
 				ContentType: "movie",
-			}); !errors.Is(err, ErrUnavailable) {
+			}); !errors.Is(err, provider.ErrUnavailable) {
 				t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
 			}
 			synctest.Wait()
@@ -311,7 +332,7 @@ func TestRedirectPolicyKeepsRequestsOnMDBList(t *testing.T) {
 			})
 			client := transport.client("test-key")
 
-			result, err := client.GetMetadata(context.Background(), Request{
+			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0073195"},
 				ContentType: "movie",
 			})
@@ -391,7 +412,7 @@ func TestRateLimiterPacesConcurrentRoutes(t *testing.T) {
 
 		// Four distinct routes flush simultaneously after one batch window.
 		start := time.Now()
-		reqs := []Request{
+		reqs := []provider.Request{
 			{ExternalIDs: map[string]string{"imdb": "tt0073195"}, ContentType: "movie"},
 			{ExternalIDs: map[string]string{"tmdb": "578"}, ContentType: "movie"},
 			{ExternalIDs: map[string]string{"imdb": "tt0903747"}, ContentType: "series"},
@@ -412,9 +433,9 @@ func TestRateLimiterPacesConcurrentRoutes(t *testing.T) {
 		if len(seen) != 4 {
 			t.Fatalf("made %d requests, want 4", len(seen))
 		}
-		// First three fire on the initial burst at +defaultBatchWindow; the
+		// First three fire on the initial burst at +documentedBatchWindow; the
 		// fourth waits ~333ms for the next token at 3 req/s.
-		fourthDelay := seen[3].at.Sub(start) - defaultBatchWindow
+		fourthDelay := seen[3].at.Sub(start) - documentedBatchWindow
 		if fourthDelay < 300*time.Millisecond {
 			t.Fatalf("fourth request waited %v past batch flush, want >= 300ms rate-limiter pacing", fourthDelay)
 		}

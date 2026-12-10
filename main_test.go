@@ -494,191 +494,149 @@ func TestUnsupportedRPCsAnswerEmptySuccessfully(t *testing.T) {
 	}
 }
 
-func TestRatingsStruct(t *testing.T) {
+// TestGetMetadataOmitsEmptyStructs verifies that a title with no ratings and
+// no advisory age leaves Ratings and Metadata nil instead of emitting empty
+// structs or zero values across the wire seam.
+func TestGetMetadataOmitsEmptyStructs(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ms, _ := newServers(http.StatusOK, `{"type":"movie","certification":"PG","commonsense":true,"age_rating":0}`)
+		ms.client.SetAPIKey("k")
 
-	tests := []struct {
-		name    string
-		ratings provider.Ratings
-		sources map[string]provider.RatingSource
-		want    map[string]any
-		wantErr bool
-	}{
-		{
-			name:    "all four host keys",
-			ratings: provider.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97, RTAudience: 89},
-			want:    map[string]any{"imdb": 8.1, "tmdb": 7.6, "rt_critic": float64(97), "rt_audience": float64(89)},
-		},
-		{
-			// A zero must never be emitted: the host merges fill-empty, so an
-			// emitted zero would look like a real rating and could displace
-			// nothing while still writing a wrong value.
-			name:    "unset ratings are omitted rather than sent as zero",
-			ratings: provider.Ratings{RTCritic: 97},
-			want:    map[string]any{"rt_critic": float64(97)},
-		},
-		{
-			// Per-source ratings ride in a nested object. A host that
-			// predates it reads only number-valued keys, so the flat four
-			// must stay exactly as they were beside it.
-			name:    "per-source ratings nest under sources",
-			ratings: provider.Ratings{IMDB: 8.1},
-			sources: map[string]provider.RatingSource{
-				provider.RatingSourceIMDB:    {Score: 81, Votes: 673852},
-				provider.RatingSourceMDBList: {Score: 86},
-			},
-			want: map[string]any{
-				"imdb": 8.1,
-				"sources": map[string]any{
-					"imdb":    map[string]any{"score": float64(81), "votes": float64(673852)},
-					"mdblist": map[string]any{"score": float64(86)},
-				},
-			},
-		},
-		{
-			name:    "no ratings at all",
-			ratings: provider.Ratings{},
-			want:    nil,
-		},
-		{
-			name:    "invalid UTF-8 source key surfaces an encoding error",
-			sources: map[string]provider.RatingSource{"\xff": {Score: 80}},
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			result, err := ratingsStruct(tt.ratings, tt.sources)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("ratingsStruct() = %v, nil error; want error", result)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ratingsStruct() returned error: %v", err)
-			}
-			if tt.want == nil {
-				if result != nil {
-					t.Fatalf("ratingsStruct() = %v, want nil", result.AsMap())
-				}
-				return
-			}
-			if result == nil {
-				t.Fatalf("ratingsStruct() = nil, want %v", tt.want)
-			}
-			if got := result.AsMap(); !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("ratingsStruct() = %v, want %v", got, tt.want)
-			}
+		response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+			ItemType:    "movie",
+			ProviderIds: mustStruct(t, map[string]any{"imdb": "tt0073195"}),
 		})
-	}
+		synctest.Wait()
+		if err != nil {
+			t.Fatalf("GetMetadata() returned error: %v", err)
+		}
+		item := response.GetItem()
+		if item == nil {
+			t.Fatal("GetMetadata() returned no item")
+		}
+		if got := item.GetContentRating(); got != "PG" {
+			t.Fatalf("ContentRating = %q, want PG", got)
+		}
+		if got := item.GetRatings(); got != nil {
+			t.Fatalf("Ratings = %v, want nil when title has no ratings", got.AsMap())
+		}
+		if got := item.GetMetadata(); got != nil {
+			t.Fatalf("Metadata = %v, want nil when title has no advisory age", got.AsMap())
+		}
+	})
 }
 
-func TestMetadataStruct(t *testing.T) {
+// TestGetMetadataNormalizesWireProviderIDs exercises wire Struct decoding
+// through metadataServer.GetMetadata: non-string and empty values are ignored
+// while mixed-case string keys flow through to MDBList lookup selection.
+func TestGetMetadataNormalizesWireProviderIDs(t *testing.T) {
 	t.Parallel()
+	fixture := fixtureBody(t)
+	synctest.Test(t, func(t *testing.T) {
+		ms, api := newServers(http.StatusOK, fixture)
+		ms.client.SetAPIKey("k")
 
-	tests := []struct {
-		name   string
-		result provider.Result
-		want   map[string]any
-	}{
-		{
-			name:   "common sense age",
-			result: provider.Result{AdvisoryAge: 13, AdvisorySource: provider.AdvisorySourceCommonSense},
-			want:   map[string]any{"advisory_age": float64(13), "advisory_source": "commonsense"},
-		},
-		{
-			name:   "mdblist derived age",
-			result: provider.Result{AdvisoryAge: 16, AdvisorySource: provider.AdvisorySourceMDBList},
-			want:   map[string]any{"advisory_age": float64(16), "advisory_source": "mdblist"},
-		},
-		{
-			name:   "no advisory age means no metadata struct",
-			result: provider.Result{AdvisorySource: provider.AdvisorySourceCommonSense},
-			want:   nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			result, err := metadataStruct(&tt.result)
-			if err != nil {
-				t.Fatalf("metadataStruct() returned error: %v", err)
-			}
-			if tt.want == nil {
-				if result != nil {
-					t.Fatalf("metadataStruct() = %v, want nil", result.AsMap())
-				}
-				return
-			}
-			if result == nil {
-				t.Fatalf("metadataStruct() = nil, want %v", tt.want)
-			}
-			if got := result.AsMap(); !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("metadataStruct() = %v, want %v", got, tt.want)
-			}
+		response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+			ItemType: "movie",
+			ProviderIds: mustStruct(t, map[string]any{
+				" IMDB ": "tt0073195",
+				"tmdb":   float64(578),
+				"tvdb":   nil,
+				"plex":   "",
+			}),
 		})
-	}
+		synctest.Wait()
+		if err != nil {
+			t.Fatalf("GetMetadata() returned error: %v", err)
+		}
+		if response.GetItem() == nil {
+			t.Fatal("GetMetadata() returned no item")
+		}
+		paths, _ := api.requests()
+		if want := []string{"/imdb/movie/tt0073195"}; !reflect.DeepEqual(paths, want) {
+			t.Fatalf("request paths = %v, want %v", paths, want)
+		}
+	})
 }
 
-func TestAPIKeyFromConfig(t *testing.T) {
+// TestConfigureExtractsAPIKey verifies every ConfigEntry shape through
+// metadataServer.configure and observable GetMetadata behavior rather than
+// calling the unexported config helper directly.
+func TestConfigureExtractsAPIKey(t *testing.T) {
 	t.Parallel()
+	fixture := fixtureBody(t)
 
 	tests := []struct {
 		name    string
 		entries []*pluginv1.ConfigEntry
-		want    string
+		wantKey string
 	}{
-		{name: "no entries", entries: nil, want: ""},
+		{name: "no entries", entries: nil},
 		{
 			name:    "the account entry declared in the manifest",
 			entries: []*pluginv1.ConfigEntry{{Key: "account", Value: mustStruct(t, map[string]any{"api_key": "secret"})}},
-			want:    "secret",
+			wantKey: "secret",
 		},
 		{
 			name:    "surrounding whitespace is trimmed",
 			entries: []*pluginv1.ConfigEntry{{Key: "account", Value: mustStruct(t, map[string]any{"api_key": "  secret  "})}},
-			want:    "secret",
+			wantKey: "secret",
 		},
 		{
 			name:    "a different config entry is ignored",
 			entries: []*pluginv1.ConfigEntry{{Key: "settings", Value: mustStruct(t, map[string]any{"api_key": "secret"})}},
-			want:    "",
 		},
 		{
 			name:    "an account entry with no value",
 			entries: []*pluginv1.ConfigEntry{{Key: "account"}},
-			want:    "",
 		},
 		{
 			name:    "an account entry with no api_key field",
 			entries: []*pluginv1.ConfigEntry{{Key: "account", Value: mustStruct(t, map[string]any{"other": "x"})}},
-			want:    "",
 		},
 		{
 			name:    "a non-string api_key",
 			entries: []*pluginv1.ConfigEntry{{Key: "account", Value: mustStruct(t, map[string]any{"api_key": float64(42)})}},
-			want:    "",
 		},
 		{
 			name:    "a nil entry is skipped",
 			entries: []*pluginv1.ConfigEntry{nil, {Key: "account", Value: mustStruct(t, map[string]any{"api_key": "secret"})}},
-			want:    "secret",
+			wantKey: "secret",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ms, api := newServers(http.StatusOK, fixture)
+				if err := ms.configure(context.Background(), tt.entries); err != nil {
+					t.Fatalf("configure() returned error: %v", err)
+				}
 
-			if got := apiKeyFromConfig(tt.entries); got != tt.want {
-				t.Fatalf("apiKeyFromConfig() = %q, want %q", got, tt.want)
-			}
+				_, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+					ItemType:    "movie",
+					ProviderIds: mustStruct(t, map[string]any{"imdb": "tt0073195"}),
+				})
+				synctest.Wait()
+				_, keys := api.requests()
+				if tt.wantKey == "" {
+					if got := status.Code(err); got != codes.FailedPrecondition {
+						t.Fatalf("GetMetadata() status = %v (%v), want FailedPrecondition", got, err)
+					}
+					if len(keys) != 0 {
+						t.Fatalf("made %d request(s) %v, want none", len(keys), keys)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("GetMetadata() returned error: %v", err)
+				}
+				if want := []string{tt.wantKey}; !reflect.DeepEqual(keys, want) {
+					t.Fatalf("apikey query values = %v, want %v", keys, want)
+				}
+			})
 		})
 	}
 }
@@ -723,38 +681,6 @@ func TestConfigureClearsTheKey(t *testing.T) {
 			t.Fatalf("made %d request(s) in total %v, want 1: an empty Configure must park the provider", len(keys), keys)
 		}
 	})
-}
-
-func TestStringMapFromStruct(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		value *structpb.Struct
-		want  map[string]string
-	}{
-		{name: "nil struct", value: nil, want: map[string]string{}},
-		{
-			name:  "string values are preserved verbatim",
-			value: mustStruct(t, map[string]any{" IMDB ": "tt0073195", "TMDB": "578"}),
-			want:  map[string]string{" IMDB ": "tt0073195", "TMDB": "578"},
-		},
-		{
-			name:  "empty and non-string values are dropped",
-			value: mustStruct(t, map[string]any{"imdb": "", "tmdb": float64(578), "tvdb": nil, "plex": "abc"}),
-			want:  map[string]string{"plex": "abc"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := stringMapFromStruct(tt.value); !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("stringMapFromStruct() = %v, want %v", got, tt.want)
-			}
-		})
-	}
 }
 
 // TestManifestContract guards the declarations the enrichment-only design

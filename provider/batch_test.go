@@ -1,4 +1,4 @@
-package provider
+package provider_test
 
 import (
 	"context"
@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
 )
 
 // movieBody is a minimal media answer carrying its own IDs, the way both the
@@ -33,16 +35,16 @@ func batchMovieBodies(ids []any) string {
 }
 
 type metadataOutcome struct {
-	result *Result
+	result *provider.Result
 	err    error
 }
 
 // lookupAll runs GetMetadata lookups concurrently, as the host's match workers do.
-func lookupAll(t *testing.T, client *Client, idProvider string, ids ...string) map[string]*Result {
+func lookupAll(t *testing.T, client *provider.Client, idProvider string, ids ...string) map[string]*provider.Result {
 	t.Helper()
 
 	outcomes := lookupAllOutcomes(client, idProvider, ids...)
-	answers := make(map[string]*Result, len(ids))
+	answers := make(map[string]*provider.Result, len(ids))
 	for id, outcome := range outcomes {
 		if outcome.err != nil {
 			t.Errorf("GetMetadata(%s) returned error: %v", id, outcome.err)
@@ -55,13 +57,13 @@ func lookupAll(t *testing.T, client *Client, idProvider string, ids ...string) m
 
 // lookupAllOutcomes runs lookups concurrently and returns each one's answer or
 // error, for batches where some lookups are expected to fail.
-func lookupAllOutcomes(client *Client, idProvider string, ids ...string) map[string]metadataOutcome {
+func lookupAllOutcomes(client *provider.Client, idProvider string, ids ...string) map[string]metadataOutcome {
 	var mu sync.Mutex
 	outcomes := make(map[string]metadataOutcome, len(ids))
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		wg.Go(func() {
-			result, err := client.GetMetadata(context.Background(), Request{
+			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{idProvider: id},
 				ContentType: "movie",
 			})
@@ -77,7 +79,7 @@ func lookupAllOutcomes(client *Client, idProvider string, ids ...string) map[str
 
 // lookupAllErrors runs lookups that are all expected to fail and returns each
 // one's error.
-func lookupAllErrors(t *testing.T, client *Client, idProvider string, ids ...string) map[string]error {
+func lookupAllErrors(t *testing.T, client *provider.Client, idProvider string, ids ...string) map[string]error {
 	t.Helper()
 
 	errs := make(map[string]error, len(ids))
@@ -90,7 +92,7 @@ func lookupAllErrors(t *testing.T, client *Client, idProvider string, ids ...str
 	return errs
 }
 
-func resultIMDB(result *Result) float64 {
+func resultIMDB(result *provider.Result) float64 {
 	if result == nil {
 		return -1
 	}
@@ -207,7 +209,7 @@ func TestUnmatchedBatchFallbackAbortsOnKeyRejected(t *testing.T) {
 			t.Fatalf("tt0000001 = (%+v, %v), want 1.1 from the batch", outcomes["tt0000001"].result, outcomes["tt0000001"].err)
 		}
 		for _, id := range []string{"tt0000002", "tt0000003", "tt0000004"} {
-			if outcomes[id].result != nil || !errors.Is(outcomes[id].err, ErrKeyRejected) {
+			if outcomes[id].result != nil || !errors.Is(outcomes[id].err, provider.ErrKeyRejected) {
 				t.Fatalf("%s = (%+v, %v), want ErrKeyRejected", id, outcomes[id].result, outcomes[id].err)
 			}
 		}
@@ -254,7 +256,7 @@ func TestLoneLookupUsesTheSingleRoute(t *testing.T) {
 		transport := newScriptedTransport(func(recordedRequest) mockResponse {
 			return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
 		})
-		client := transport.client("test-key", WithUserAgent("silo-plugin-metadata-mdblist/1.2.3"))
+		client := transport.client("test-key", provider.WithUserAgent("silo-plugin-metadata-mdblist/1.2.3"))
 
 		answers := lookupAll(t, client, "imdb", "tt0073195")
 
@@ -289,10 +291,10 @@ func TestDuplicateLookupsShareOneSlot(t *testing.T) {
 		client := transport.client("test-key")
 
 		var wg sync.WaitGroup
-		results := make([]*Result, 3)
+		results := make([]*provider.Result, 3)
 		for i := range results {
 			wg.Go(func() {
-				results[i], _ = client.GetMetadata(context.Background(), Request{
+				results[i], _ = client.GetMetadata(context.Background(), provider.Request{
 					ExternalIDs: map[string]string{"imdb": "tt0073195"},
 					ContentType: "movie",
 				})
@@ -370,7 +372,7 @@ func TestFailedBatchReportsTheOutageWithoutRetrying(t *testing.T) {
 			t.Fatalf("made %d requests, want the one failed batch and no retries during an outage", len(requests))
 		}
 		for id, err := range errs {
-			if !errors.Is(err, ErrUnavailable) {
+			if !errors.Is(err, provider.ErrUnavailable) {
 				t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
 			}
 		}
@@ -399,7 +401,7 @@ func TestFullQueueSendsBeforeTheWindowEnds(t *testing.T) {
 		start := time.Now()
 		lookupAll(t, client, "imdb", "tt0000005", "tt0000006")
 		if elapsed := time.Since(start); elapsed != 0 {
-			t.Fatalf("full batch waited %v, want immediate flush before the %v window", elapsed, defaultBatchWindow)
+			t.Fatalf("full batch waited %v, want immediate flush before the %v window", elapsed, documentedBatchWindow)
 		}
 	})
 }
@@ -417,7 +419,7 @@ func TestCallerCancellationDoesNotStrandOthers(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancelled := make(chan error, 1)
 		go func() {
-			_, err := client.GetMetadata(ctx, Request{
+			_, err := client.GetMetadata(ctx, provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0000001"},
 				ContentType: "movie",
 			})
@@ -430,7 +432,7 @@ func TestCallerCancellationDoesNotStrandOthers(t *testing.T) {
 			t.Fatalf("cancelled caller got %v, want context.Canceled", err)
 		}
 
-		result, err := client.GetMetadata(context.Background(), Request{
+		result, err := client.GetMetadata(context.Background(), provider.Request{
 			ExternalIDs: map[string]string{"imdb": "tt0000002"},
 			ContentType: "movie",
 		})
@@ -500,8 +502,8 @@ func TestLoweredBatchLimitLapses(t *testing.T) {
 		rejectLarge = false
 		mu.Unlock()
 
-		// Just before batchLimitTTL lapses, a burst of 4 still splits into 2+2.
-		time.Sleep(batchLimitTTL - time.Minute)
+		// Just before the 24-hour lapse, a burst of 4 still splits into 2+2.
+		time.Sleep(documentedBatchLimitTTL - time.Minute)
 		beforeLapse := len(transport.seen())
 		lookupAll(t, client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
 		if got := transport.seen()[beforeLapse:]; len(got) != 2 {
@@ -579,7 +581,7 @@ func TestClearingAPIKeyDuringBatchWindowSendsNoRequest(t *testing.T) {
 				outcomes := make(chan metadataOutcome, len(tt.ids))
 				for _, id := range tt.ids {
 					go func() {
-						result, err := client.GetMetadata(context.Background(), Request{
+						result, err := client.GetMetadata(context.Background(), provider.Request{
 							ExternalIDs: map[string]string{"imdb": id},
 							ContentType: "movie",
 						})
@@ -592,7 +594,7 @@ func TestClearingAPIKeyDuringBatchWindowSendsNoRequest(t *testing.T) {
 
 				for range tt.ids {
 					outcome := <-outcomes
-					if outcome.result != nil || !errors.Is(outcome.err, ErrNotConfigured) {
+					if outcome.result != nil || !errors.Is(outcome.err, provider.ErrNotConfigured) {
 						t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrNotConfigured)", outcome.result, outcome.err)
 					}
 				}
@@ -639,7 +641,7 @@ func TestOneBadIDDoesNotTurnBatchingOff(t *testing.T) {
 			}
 		}
 		// The refusal is this title's alone, and says so.
-		if outcomes[bad].result != nil || !errors.Is(outcomes[bad].err, ErrUnusableAnswer) {
+		if outcomes[bad].result != nil || !errors.Is(outcomes[bad].err, provider.ErrUnusableAnswer) {
 			t.Fatalf("%s = (%+v, %v), want ErrUnusableAnswer", bad, outcomes[bad].result, outcomes[bad].err)
 		}
 
@@ -673,7 +675,7 @@ func TestInBandQuotaErrorOnABatchPausesWithoutSplitting(t *testing.T) {
 		client := transport.client("test-key")
 
 		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
-			if !errors.Is(err, ErrQuotaExhausted) {
+			if !errors.Is(err, provider.ErrQuotaExhausted) {
 				t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
 			}
 		}
@@ -682,10 +684,10 @@ func TestInBandQuotaErrorOnABatchPausesWithoutSplitting(t *testing.T) {
 		}
 
 		// While paused, another lookup spends no request.
-		if _, err := client.GetMetadata(context.Background(), Request{
+		if _, err := client.GetMetadata(context.Background(), provider.Request{
 			ExternalIDs: map[string]string{"imdb": "tt0000004"},
 			ContentType: "movie",
-		}); !errors.Is(err, ErrQuotaExhausted) {
+		}); !errors.Is(err, provider.ErrQuotaExhausted) {
 			t.Fatalf("paused lookup error = %v, want ErrQuotaExhausted", err)
 		}
 		if got := len(transport.seen()); got != 1 {
@@ -714,7 +716,7 @@ func TestInBandErrorOnABatchIsAnOutage(t *testing.T) {
 		client := transport.client("test-key")
 
 		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
-			if !errors.Is(err, ErrUnavailable) {
+			if !errors.Is(err, provider.ErrUnavailable) {
 				t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
 			}
 		}
@@ -723,10 +725,10 @@ func TestInBandErrorOnABatchIsAnOutage(t *testing.T) {
 		}
 
 		// Not paused: a subsequent lookup still reaches MDBList.
-		if _, err := client.GetMetadata(context.Background(), Request{
+		if _, err := client.GetMetadata(context.Background(), provider.Request{
 			ExternalIDs: map[string]string{"imdb": "tt0000004"},
 			ContentType: "movie",
-		}); !errors.Is(err, ErrUnusableAnswer) {
+		}); !errors.Is(err, provider.ErrUnusableAnswer) {
 			t.Fatalf("follow-up lookup error = %v, want ErrUnusableAnswer", err)
 		}
 		synctest.Wait()
@@ -745,7 +747,7 @@ func TestNonJSONBatch200IsOutageWithoutSplitting(t *testing.T) {
 		client := transport.client("test-key")
 
 		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
-			if !errors.Is(err, ErrUnavailable) {
+			if !errors.Is(err, provider.ErrUnavailable) {
 				t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
 			}
 		}
@@ -773,7 +775,7 @@ func TestBatchElementErrorsAreNotDroppedAsNotFound(t *testing.T) {
 			if outcomes["tt0000001"].err != nil || resultIMDB(outcomes["tt0000001"].result) != 8.1 {
 				t.Fatalf("tt0000001 = (%+v, %v), want valid sibling result", outcomes["tt0000001"].result, outcomes["tt0000001"].err)
 			}
-			if outcomes["tt0000002"].result != nil || !errors.Is(outcomes["tt0000002"].err, ErrUnusableAnswer) {
+			if outcomes["tt0000002"].result != nil || !errors.Is(outcomes["tt0000002"].err, provider.ErrUnusableAnswer) {
 				t.Fatalf("tt0000002 = (%+v, %v), want ErrUnusableAnswer", outcomes["tt0000002"].result, outcomes["tt0000002"].err)
 			}
 		})
@@ -797,7 +799,7 @@ func TestBatchElementErrorsAreNotDroppedAsNotFound(t *testing.T) {
 			if outcomes["tt0000001"].err != nil || resultIMDB(outcomes["tt0000001"].result) != 8.1 {
 				t.Fatalf("tt0000001 = (%+v, %v), want valid sibling result", outcomes["tt0000001"].result, outcomes["tt0000001"].err)
 			}
-			if outcomes["tt0000002"].result != nil || !errors.Is(outcomes["tt0000002"].err, ErrUnusableAnswer) {
+			if outcomes["tt0000002"].result != nil || !errors.Is(outcomes["tt0000002"].err, provider.ErrUnusableAnswer) {
 				t.Fatalf("tt0000002 = (%+v, %v), want ErrUnusableAnswer", outcomes["tt0000002"].result, outcomes["tt0000002"].err)
 			}
 			if outcomes["tt0000003"].result != nil || outcomes["tt0000003"].err != nil {
@@ -822,13 +824,13 @@ func TestBatchElementErrorsAreNotDroppedAsNotFound(t *testing.T) {
 			if outcomes["tt0000001"].err != nil || resultIMDB(outcomes["tt0000001"].result) != 8.1 {
 				t.Fatalf("tt0000001 = (%+v, %v), want valid sibling result", outcomes["tt0000001"].result, outcomes["tt0000001"].err)
 			}
-			if !errors.Is(outcomes["tt0000002"].err, ErrQuotaExhausted) {
+			if !errors.Is(outcomes["tt0000002"].err, provider.ErrQuotaExhausted) {
 				t.Fatalf("tt0000002 error = %v, want ErrQuotaExhausted", outcomes["tt0000002"].err)
 			}
-			if _, err := client.GetMetadata(context.Background(), Request{
+			if _, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0000003"},
 				ContentType: "movie",
-			}); !errors.Is(err, ErrQuotaExhausted) {
+			}); !errors.Is(err, provider.ErrQuotaExhausted) {
 				t.Fatalf("follow-up error = %v, want ErrQuotaExhausted while paused", err)
 			}
 			if got := len(transport.seen()); got != 1 {
@@ -851,14 +853,14 @@ func TestBatch429PausesTheClient(t *testing.T) {
 		client := transport.client("test-key")
 
 		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002") {
-			if !errors.Is(err, ErrQuotaExhausted) {
+			if !errors.Is(err, provider.ErrQuotaExhausted) {
 				t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
 			}
 		}
-		if _, err := client.GetMetadata(context.Background(), Request{
+		if _, err := client.GetMetadata(context.Background(), provider.Request{
 			ExternalIDs: map[string]string{"imdb": "tt0000003"},
 			ContentType: "movie",
-		}); !errors.Is(err, ErrQuotaExhausted) {
+		}); !errors.Is(err, provider.ErrQuotaExhausted) {
 			t.Fatalf("paused lookup error = %v, want ErrQuotaExhausted", err)
 		}
 
@@ -903,14 +905,14 @@ func TestInBandQuotaErrorOnBatchWithMistypedSiblingField(t *testing.T) {
 		client := transport.client("test-key")
 
 		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002") {
-			if !errors.Is(err, ErrQuotaExhausted) {
+			if !errors.Is(err, provider.ErrQuotaExhausted) {
 				t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
 			}
 		}
-		if _, err := client.GetMetadata(context.Background(), Request{
+		if _, err := client.GetMetadata(context.Background(), provider.Request{
 			ExternalIDs: map[string]string{"imdb": "tt0000003"},
 			ContentType: "movie",
-		}); !errors.Is(err, ErrQuotaExhausted) {
+		}); !errors.Is(err, provider.ErrQuotaExhausted) {
 			t.Fatalf("follow-up error = %v, want ErrQuotaExhausted while paused", err)
 		}
 		if got := len(transport.seen()); got != 1 {
@@ -933,7 +935,7 @@ func TestBatchHalvingAbortsRightHalfOnKeyRejected(t *testing.T) {
 		client := transport.client("test-key")
 
 		for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004") {
-			if !errors.Is(err, ErrKeyRejected) {
+			if !errors.Is(err, provider.ErrKeyRejected) {
 				t.Fatalf("%s error = %v, want ErrKeyRejected", id, err)
 			}
 		}
@@ -974,9 +976,9 @@ func TestBatchChunkingAbortsRemainingChunksOnKeyRejected(t *testing.T) {
 		})
 		client := transport.client("test-key")
 
-		// Queue burst 1 of 4; it flushes after defaultBatchWindow and blocks on
-		// the server while still having limit == maxBatchSize.
-		burst1Done := make(chan map[string]*Result, 1)
+		// Queue burst 1 of 4; it flushes after the batch window and blocks on
+		// the server while still having the full batch limit.
+		burst1Done := make(chan map[string]*provider.Result, 1)
 		go func() {
 			burst1Done <- lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
 		}()
@@ -1001,7 +1003,7 @@ func TestBatchChunkingAbortsRemainingChunksOnKeyRejected(t *testing.T) {
 
 		errs := <-burst2Done
 		for id, err := range errs {
-			if !errors.Is(err, ErrKeyRejected) {
+			if !errors.Is(err, provider.ErrKeyRejected) {
 				t.Fatalf("%s error = %v, want ErrKeyRejected", id, err)
 			}
 		}
@@ -1055,7 +1057,7 @@ func TestFailedFallbackInHalfDoesNotLowerBatchLimit(t *testing.T) {
 		client := transport.client("test-key")
 
 		outcomes := lookupAllOutcomes(client, "imdb", "tt0000001", bad, "tt0000003", "tt0000004")
-		if outcomes[bad].result != nil || !errors.Is(outcomes[bad].err, ErrUnusableAnswer) {
+		if outcomes[bad].result != nil || !errors.Is(outcomes[bad].err, provider.ErrUnusableAnswer) {
 			t.Fatalf("%s = (%+v, %v), want ErrUnusableAnswer", bad, outcomes[bad].result, outcomes[bad].err)
 		}
 		for _, id := range []string{"tt0000001", "tt0000003", "tt0000004"} {
