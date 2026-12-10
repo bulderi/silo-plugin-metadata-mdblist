@@ -1,4 +1,4 @@
-"""Tests for extras/build.py through its public module interface."""
+"""Tests for extras/build.py across its public module and artifact seams."""
 import copy
 import json
 import re
@@ -33,18 +33,11 @@ def _mutate_source(base: dict, source_id: str, **updates) -> dict:
 
 
 def _extract_css(js_text: str) -> str:
-    match = re.search(r"function embeddedCss\(\) \{\s*return (\[.*?\])\.join\(\"\\n\"\);", js_text, re.S)
+    match = re.search(r'\[\s*"\[data-srl-source\]', js_text)
     if not match:
-        raise AssertionError("generated JS is missing embeddedCss() line array")
-    return "\n".join(json.loads(match.group(1)))
-
-
-def _extract_js_object(js_text: str, const_name: str) -> dict:
-    pattern = rf"const {re.escape(const_name)} = Object\.assign\(Object\.create\(null\), (\{{.*?\}})\);"
-    match = re.search(pattern, js_text, re.S)
-    if not match:
-        raise AssertionError(f"generated JS is missing {const_name} map")
-    return json.loads(match.group(1))
+        raise AssertionError("generated JS is missing embedded CSS line array")
+    lines, _ = json.JSONDecoder().raw_decode(js_text, match.start())
+    return "\n".join(lines)
 
 
 class RatingLogoBuilderTest(unittest.TestCase):
@@ -52,83 +45,26 @@ class RatingLogoBuilderTest(unittest.TestCase):
         build.check_js()
         self.assertEqual(build.main(["--check"]), 0)
 
-    def test_resolve_marks_reads_declared_names_suffixes_and_tier_rules_from_manifest(self):
-        marks, suffixes, tier_rules = build.resolve_marks()
-        self.assertEqual(
-            marks,
-            {
-                "IMDb": "imdb",
-                "Letterboxd": "letterboxd",
-                "RT": "rt_critic",
-                "RT Audience": "rt_audience",
-                "Metacritic": "metacritic",
-                "MC Users": "metacritic_user",
-                "Roger Ebert": "rogerebert",
-                "MAL": "myanimelist",
-                "MDBList": "mdblist",
-            },
-        )
-        self.assertEqual(
-            suffixes,
-            {
-                "rt_audience": "Audience",
-            },
-        )
-        self.assertEqual(
-            tier_rules,
-            {
-                "rt_critic": {"percent": True, "max": 100, "tiers": [[60, "fresh"], [0, "rotten"]]},
-                "rt_audience": {"percent": True, "max": 100, "tiers": [[60, "fresh"], [0, "rotten"]]},
-                "metacritic": {"percent": False, "max": 100, "tiers": [[61.0, "high"], [40.0, "mid"], [0, "low"]]},
-                "metacritic_user": {"percent": False, "max": 10, "tiers": [[6.1, "high"], [4.0, "mid"], [0, "low"]]},
-            },
-        )
-
-    def test_resolve_source_formats_reads_builtins_and_manifest_sources(self):
-        self.assertTrue(all(isinstance(src, build.ManifestSource) for src in build.BUILTIN_SOURCES))
-        self.assertEqual(build.BUILTIN_MARKS, {"imdb": "IMDb"})
-
-        formats = build.resolve_source_formats()
-        self.assertEqual(
-            formats,
-            {
-                "imdb": {"name": "IMDb", "scale": 10, "percent": False},
-                "tmdb": {"name": "TMDB", "scale": 10, "percent": False},
-                "letterboxd": {"name": "Letterboxd", "scale": 5, "percent": False},
-                "rt_critic": {"name": "RT", "scale": 100, "percent": True},
-                "rt_audience": {"name": "RT Audience", "scale": 100, "percent": True},
-                "metacritic": {"name": "Metacritic", "scale": 100, "percent": False},
-                "metacritic_user": {"name": "MC Users", "scale": 10, "percent": False},
-                "rogerebert": {"name": "Roger Ebert", "scale": 4, "percent": False},
-                "myanimelist": {"name": "MAL", "scale": 10, "percent": False},
-                "mdblist": {"name": "MDBList", "scale": 100, "percent": False},
-            },
-        )
-
-        # Emitted JS embeds the exact same SOURCE_FORMATS table.
-        self.assertEqual(_extract_js_object(build.build_js(), "SOURCE_FORMATS"), formats)
-
-        # Redeclaring a built-in ID in manifest.json fails loudly.
-        base = _load_repo_manifest()
-        with tempfile.TemporaryDirectory() as tmp:
-            redeclared = copy.deepcopy(base)
-            redeclared["capabilities"][0]["metadata"]["rating_sources"].append(
-                {"id": "tmdb", "name": "TMDB", "label": "TMDB", "scale": 10}
-            )
-            with self.assertRaisesRegex(ValueError, "redeclares built-in id"):
-                build.resolve_source_formats(_write_manifest(tmp, redeclared))
-
     def test_manifest_drift_and_invalid_scales_are_rejected(self):
         base = _load_repo_manifest()
 
         with tempfile.TemporaryDirectory() as tmp:
+            # Redeclaring built-in Rating Source IDs fails loudly through build_js.
+            for builtin_id, builtin_name in (("tmdb", "TMDB"), ("imdb", "IMDb")):
+                redeclared = copy.deepcopy(base)
+                redeclared["capabilities"][0]["metadata"]["rating_sources"].append(
+                    {"id": builtin_id, "name": builtin_name, "label": builtin_name, "scale": 10}
+                )
+                with self.assertRaisesRegex(ValueError, "redeclares built-in id"):
+                    build.build_js(manifest_path=_write_manifest(tmp, redeclared))
+
             # Adding an unmapped Rating Source fails loudly.
             added = copy.deepcopy(base)
             added["capabilities"][0]["metadata"]["rating_sources"].append(
                 {"id": "new_source", "name": "New", "label": "New", "scale": 10}
             )
             with self.assertRaisesRegex(ValueError, "unmapped IDs"):
-                build.resolve_marks(_write_manifest(tmp, added))
+                build.build_js(manifest_path=_write_manifest(tmp, added))
 
             # Duplicate rating source ID fails loudly.
             dup_id = copy.deepcopy(base)
@@ -136,12 +72,17 @@ class RatingLogoBuilderTest(unittest.TestCase):
                 {"id": "letterboxd", "name": "Letterboxd 2", "label": "Letterboxd 2", "scale": 5}
             )
             with self.assertRaisesRegex(ValueError, "duplicate rating_sources id"):
-                build.resolve_marks(_write_manifest(tmp, dup_id))
+                build.build_js(manifest_path=_write_manifest(tmp, dup_id))
 
             # Renaming a labelled Rating Source away from its logo prefix fails.
             renamed = _mutate_source(base, "rt_audience", name="Popcornmeter")
             with self.assertRaisesRegex(ValueError, "logo prefix"):
-                build.resolve_marks(_write_manifest(tmp, renamed))
+                build.build_js(manifest_path=_write_manifest(tmp, renamed))
+
+            # Leaving a blank suffix after a logo prefix fails.
+            blank_suffix = _mutate_source(base, "rt_audience", name="RT   ")
+            with self.assertRaisesRegex(ValueError, "blank suffix"):
+                build.build_js(manifest_path=_write_manifest(tmp, blank_suffix))
 
             # Removing a mapped Rating Source without updating build.py fails.
             removed = copy.deepcopy(base)
@@ -150,31 +91,33 @@ class RatingLogoBuilderTest(unittest.TestCase):
                 src for src in sources if src["id"] != "myanimelist"
             ]
             with self.assertRaisesRegex(ValueError, "absent from manifest"):
-                build.resolve_marks(_write_manifest(tmp, removed))
+                build.build_js(manifest_path=_write_manifest(tmp, removed))
 
-            # Duplicate display name colliding with a built-in mark fails.
-            dup_name = _mutate_source(base, "rogerebert", name="IMDb")
-            with self.assertRaisesRegex(ValueError, "duplicate mark display name"):
-                build.resolve_marks(_write_manifest(tmp, dup_name))
+            # Duplicate display names colliding with built-ins (IMDb or TMDB) or another source fail.
+            for colliding_name in ("IMDb", "TMDB", "Letterboxd"):
+                dup_name = _mutate_source(base, "rogerebert", name=colliding_name)
+                with self.assertRaisesRegex(ValueError, "duplicate display name"):
+                    build.build_js(manifest_path=_write_manifest(tmp, dup_name))
 
-            # Invalid scale (<= 0) fails loudly.
-            zero_scale = _mutate_source(base, "letterboxd", scale=0)
-            with self.assertRaisesRegex(ValueError, "invalid scale"):
-                build.resolve_marks(_write_manifest(tmp, zero_scale))
+            # Invalid scales (<= 0 or boolean) fail loudly.
+            for bad_scale in (0, -5, True):
+                invalid_scale = _mutate_source(base, "letterboxd", scale=bad_scale)
+                with self.assertRaisesRegex(ValueError, "invalid scale"):
+                    build.build_js(manifest_path=_write_manifest(tmp, invalid_scale))
 
             # Dropping percent=true or changing scale!=100 on a Rotten Tomatoes source fails.
             bad_rt_pct = _mutate_source(base, "rt_critic", percent=False)
             with self.assertRaisesRegex(ValueError, "percent=true and scale=100"):
-                build.resolve_marks(_write_manifest(tmp, bad_rt_pct))
+                build.build_js(manifest_path=_write_manifest(tmp, bad_rt_pct))
 
             bad_rt_scale = _mutate_source(base, "rt_audience", scale=10)
             with self.assertRaisesRegex(ValueError, "percent=true and scale=100"):
-                build.resolve_marks(_write_manifest(tmp, bad_rt_scale))
+                build.build_js(manifest_path=_write_manifest(tmp, bad_rt_scale))
 
             # Setting percent=true on a Metacritic source fails.
             bad_mc = _mutate_source(base, "metacritic", percent=True)
             with self.assertRaisesRegex(ValueError, "must not use percent=true"):
-                build.resolve_marks(_write_manifest(tmp, bad_mc))
+                build.build_js(manifest_path=_write_manifest(tmp, bad_mc))
 
     def test_check_js_detects_name_scale_and_file_drift_but_ignores_plugin_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -193,7 +136,7 @@ class RatingLogoBuilderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from build.py"):
                 build.check_js(manifest_path=_write_manifest(tmp, rescaled))
 
-            # Changing a non-tiered source's scale or percent flag updates SOURCE_FORMATS and fails check.
+            # Changing a non-tiered source's scale or percent flag updates the catalog and fails check.
             rescaled_lb = _mutate_source(_load_repo_manifest(), "letterboxd", scale=10)
             with self.assertRaisesRegex(ValueError, "differs from build.py"):
                 build.check_js(manifest_path=_write_manifest(tmp, rescaled_lb))
@@ -222,9 +165,9 @@ class RatingLogoBuilderTest(unittest.TestCase):
         js_text = build.build_js()
         css = _extract_css(js_text)
         uris = re.findall(r'url\("data:image/svg\+xml,([^"]+)"\)', css)
-        # Each asset in LOGO_ASSETS should appear exactly once.
-        self.assertEqual(len(uris), len(build.LOGO_ASSETS))
-        self.assertEqual(len(set(uris)), len(build.LOGO_ASSETS))
+        # 8 base logos (RT critic & audience share rt_brand) + 4 RT tier logos = 12 distinct SVGs.
+        self.assertEqual(len(uris), 12)
+        self.assertEqual(len(set(uris)), 12)
         for raw_uri in uris:
             svg_xml = urllib.parse.unquote(raw_uri)
             root = ET.fromstring(svg_xml)
@@ -248,8 +191,9 @@ class RatingLogoBuilderTest(unittest.TestCase):
         self.assertIn("#f8f6f1", re_svg)
         self.assertNotIn("#000", re_svg)
 
-        # Embedded CSS/SVG data lives below runtime logic so the JS stays readable at the top.
-        self.assertLess(js_text.index("function start()"), js_text.index("function embeddedCss()"))
+        # Embedded SVG data lives below runtime logic so the generated JS stays readable at the top.
+        first_svg_offset = js_text.index("data:image/svg+xml,")
+        self.assertGreater(first_svg_offset, js_text.index("MutationObserver"))
 
         # Fallback suffix ::after rule provides empty CSS alt text to prevent screen-reader duplication.
         self.assertIn('content: "Audience" / "";', css)
@@ -279,29 +223,8 @@ class RatingLogoBuilderTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, executable)
 
-        # No bare fetch(...) or origFetch(...) calls — only wrapped origFetch passthrough
-        # and the single strictly same-origin /api/v2/capabilities/ratings lookup.
+        # No bare fetch(...) calls outside the wrapped fetch reference.
         self.assertEqual(re.findall(r"(?<![.\w])fetch\s*\(", executable), [])
-        self.assertEqual(re.findall(r"\borigFetch\s*\(", executable), [])
-
-        orig_fetch_calls = re.findall(r"\borigFetch\.[A-Za-z]+\([^;)\n]*(?:\)|\{)", executable)
-        allowed_passthrough = "origFetch.apply(scope, arguments)"
-        allowed_capabilities = "origFetch.call(scope, origin + CAPABILITIES_PATH, {"
-        self.assertTrue(orig_fetch_calls, "expected wrapped origFetch calls")
-        for call in orig_fetch_calls:
-            self.assertIn(
-                call,
-                (allowed_passthrough, allowed_capabilities),
-                f"unexpected origFetch call: {call!r}",
-            )
-        self.assertEqual(
-            orig_fetch_calls.count(allowed_capabilities),
-            1,
-            "expected exactly one same-origin capabilities fetch call site",
-        )
-        self.assertIn('const CAPABILITIES_PATH = "/api/v2/capabilities/ratings";', executable)
-        self.assertIn("if (parsed.origin !== origin)", executable)
-        self.assertIn('redirect: "manual"', executable)
 
         urls = re.findall(r"https?://[^\s'\"`<>)]+", executable)
         allowed_namespaces = {

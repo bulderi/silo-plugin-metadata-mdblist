@@ -861,9 +861,34 @@ test("respects enabled capabilities for admins and leaves disabled rating_source
   assert.equal(untouchedJson.ratings.length, 3);
 });
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function observableJsonResponse(payload, onCloneRead, opts = {}) {
+  const res = jsonResponse(payload, opts);
+  const origClone = res.clone.bind(res);
+  res.clone = () => {
+    const cloned = origClone();
+    const origJson = cloned.json.bind(cloned);
+    cloned.json = async () => {
+      const value = await origJson();
+      onCloneRead();
+      return value;
+    };
+    return cloned;
+  };
+  return res;
+}
+
 test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth headers, honors TTL, and invalidates on admin writes", async () => {
   let capCalls = [];
   let pendingCapResolve = null;
+  let itemCloneGates = new Map();
   let currentEnabled = [
     { source: "letterboxd", name: "Letterboxd" },
     { source: "metacritic", name: "Metacritic" },
@@ -900,6 +925,11 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
       return Promise.resolve(jsonResponse({ ok: true }));
     }
     const id = url.split("/").pop();
+    const onCloneRead = itemCloneGates.get(id);
+    if (onCloneRead) {
+      itemCloneGates.delete(id);
+      return Promise.resolve(observableJsonResponse(makeItemPayload(id), onCloneRead));
+    }
     return Promise.resolve(jsonResponse(makeItemPayload(id)));
   };
 
@@ -910,9 +940,15 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
   runScript();
 
   // Hold the first deep-link capabilities fetch open while two item requests arrive concurrently.
+  const firstCapStarted = deferred();
+  const item1Read = deferred();
+  const item2Read = deferred();
+  itemCloneGates.set("item-1", item1Read.resolve);
+  itemCloneGates.set("item-2", item2Read.resolve);
   let releaseFirstCap;
   pendingCapResolve = (resolve) => {
     releaseFirstCap = () => resolve(jsonResponse({ state: "available", sources: currentEnabled }));
+    firstCapStarted.resolve();
   };
 
   const p1 = window.fetch("/api/v2/catalog/items/item-1", {
@@ -936,8 +972,9 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
     }),
   );
 
-  // Yield microtasks so both item responses clone/parse and join the single capabilities request.
-  await new Promise((r) => setTimeout(r, 10));
+  // Wait deterministically until both item responses are parsed and the capabilities fetch is in flight.
+  await Promise.all([firstCapStarted.promise, item1Read.promise, item2Read.promise]);
+  await Promise.resolve();
   assert.equal(capCalls.length, 1, "deduplicates concurrent deep-link capabilities calls to 1");
   assert.equal(capCalls[0].url, "https://silo.example.com/api/v2/capabilities/ratings");
   assert.equal(capCalls[0].init.method, "GET");
@@ -999,6 +1036,7 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
 
   // Race guard: a capabilities fetch that started BEFORE an admin write must not repopulate cache.
   advanceTime(61_000);
+  const staleCapStarted = deferred();
   let releaseStaleCap;
   pendingCapResolve = (resolve) => {
     releaseStaleCap = () =>
@@ -1008,9 +1046,10 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
           sources: [{ source: "letterboxd", name: "Letterboxd" }],
         }),
       );
+    staleCapStarted.resolve();
   };
   const staleCapPromise = window.fetch("/api/v2/capabilities/ratings");
-  await new Promise((r) => setTimeout(r, 5));
+  await staleCapStarted.promise;
   currentEnabled = [
     { source: "letterboxd", name: "Letterboxd" },
     { source: "metacritic", name: "Metacritic" },
@@ -1030,6 +1069,9 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
   // Concurrent Silo capabilities fetch + item fetch deduplicate to a single capabilities request.
   advanceTime(61_000);
   const capCountBeforeConcurrent = capCalls.length;
+  const siloCapStarted = deferred();
+  const item7Read = deferred();
+  itemCloneGates.set("item-7", item7Read.resolve);
   let releaseSiloCap;
   pendingCapResolve = (resolve) => {
     releaseSiloCap = () =>
@@ -1042,6 +1084,7 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
           ],
         }),
       );
+    siloCapStarted.resolve();
   };
   const siloCapReq = window.fetch("/api/v2/capabilities/ratings");
   const concurrentItemReq = window.fetch(
@@ -1053,7 +1096,8 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
       ],
     },
   );
-  await new Promise((r) => setTimeout(r, 10));
+  await Promise.all([siloCapStarted.promise, item7Read.promise]);
+  await Promise.resolve();
   assert.equal(
     capCalls.length,
     capCountBeforeConcurrent + 1,
@@ -1289,4 +1333,83 @@ test("fails open on errors, non-JSON, cross-origin URLs, non-GET requests, and i
   const stillCached = await window.fetch("/api/v2/catalog/items/123");
   assert.equal((await stillCached.json()).ratings.length, 4);
   assert.equal(capFetches, countBeforeCrossAdmin, "cross-origin admin PUT does not clear cache");
+});
+
+test("deep-link non-JSON capabilities response cancels its body without parsing JSON, and observed capabilities rejections propagate cleanly", async () => {
+  let htmlJsonCalled = false;
+  let htmlBodyCancelled = false;
+  let mode = "html-200";
+  const originals = new Map();
+
+  const expandablePayload = {
+    id: "html-cap-item",
+    ratings: [
+      { source: "imdb", name: "IMDb", score: 81, display: "8.1" },
+      { source: "tmdb", name: "TMDB", score: 76, display: "7.6" },
+      { source: "letterboxd", name: "Letterboxd", score: 80, display: "4.0" },
+    ],
+    rating_sources: [
+      { source: "imdb", score: 81 },
+      { source: "tmdb", score: 76 },
+      { source: "letterboxd", score: 80 },
+      { source: "metacritic", score: 87 },
+    ],
+  };
+
+  let rejectObservedCap = null;
+  const observedCapStarted = deferred();
+  const itemDuringRejectRead = deferred();
+
+  const fetchImpl = (input) => {
+    const url = typeof input === "string" ? input : input.url || input.href;
+    if (url.endsWith("/api/v2/capabilities/ratings")) {
+      if (mode === "html-200") {
+        return Promise.resolve({
+          status: 200,
+          headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
+          body: {
+            cancel() {
+              htmlBodyCancelled = true;
+              return Promise.resolve();
+            },
+          },
+          json() {
+            htmlJsonCalled = true;
+            return Promise.reject(new SyntaxError("unexpected HTML"));
+          },
+        });
+      }
+      return new Promise((_, reject) => {
+        rejectObservedCap = () => reject(new TypeError("capabilities network down"));
+        observedCapStarted.resolve();
+      });
+    }
+    const res =
+      mode === "reject-observed"
+        ? observableJsonResponse(expandablePayload, itemDuringRejectRead.resolve)
+        : jsonResponse(expandablePayload);
+    originals.set(url, res);
+    return Promise.resolve(res);
+  };
+
+  const { window, runScript } = createDom({ fetchImpl });
+  runScript();
+
+  const res = await window.fetch("/api/v2/catalog/items/html-cap-item");
+  assert.equal(res, originals.get("/api/v2/catalog/items/html-cap-item"));
+  assert.equal(htmlJsonCalled, false, "skips json() when deep-link capabilities returns text/html");
+  assert.equal(htmlBodyCancelled, true, "cancels non-JSON deep-link capabilities body");
+
+  // When Silo's capabilities fetch rejects while a concurrent item fetch joins it,
+  // Silo receives the rejection and the item fetch fails open untouched.
+  mode = "reject-observed";
+  const capReq = window.fetch("/api/v2/capabilities/ratings");
+  const itemReq = window.fetch("/api/v2/catalog/items/concurrent-reject");
+  await Promise.all([observedCapStarted.promise, itemDuringRejectRead.promise]);
+  await Promise.resolve();
+  rejectObservedCap();
+  await assert.rejects(() => capReq, /capabilities network down/);
+  const fallbackItemRes = await itemReq;
+  assert.equal(fallbackItemRes, originals.get("/api/v2/catalog/items/concurrent-reject"));
+  assert.equal((await fallbackItemRes.json()).ratings.length, 3);
 });

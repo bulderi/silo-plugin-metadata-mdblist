@@ -68,32 +68,12 @@ class Tier(Enum):
 
 
 @dataclass(frozen=True)
-class TierRule:
-    percent: bool
-    max_value: int | float
-    tiers: tuple[tuple[int | float, Tier], ...]
-
-    def to_json(self) -> dict[str, object]:
-        return {
-            "percent": self.percent,
-            "max": self.max_value,
-            "tiers": [[threshold, tier.value] for threshold, tier in self.tiers],
-        }
-
-
-@dataclass(frozen=True)
-class ManifestSource:
+class _ManifestSource:
     id: str
     name: str
     scale: float
     percent: bool = False
-
-    def to_format_json(self) -> dict[str, object]:
-        return {
-            "name": self.name,
-            "scale": _json_number(self.scale),
-            "percent": self.percent,
-        }
+    zero_is_unrated: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +98,31 @@ class SourceSpec:
     @property
     def colors_score(self) -> bool:
         return self.tier_scheme is TierScheme.METACRITIC
+
+
+@dataclass(frozen=True)
+class _ResolvedSource:
+    id: str
+    name: str
+    scale: float
+    percent: bool
+    zero_is_unrated: bool
+    spec: SourceSpec | None = None
+    label_suffix: str | None = None
+    tiers: tuple[tuple[int | float, Tier], ...] = ()
+
+    def to_runtime_json(self) -> dict[str, object]:
+        entry: dict[str, object] = {
+            "name": self.name,
+            "scale": _json_number(self.scale),
+            "percent": self.percent,
+            "logo": self.spec is not None,
+        }
+        if self.zero_is_unrated:
+            entry["zeroIsUnrated"] = True
+        if self.tiers:
+            entry["tiers"] = [[_json_number(threshold), tier.value] for threshold, tier in self.tiers]
+        return entry
 
 
 def _local_tag(tag: str) -> str:
@@ -259,14 +264,12 @@ SOURCE_SPECS: dict[str, SourceSpec] = {
 }
 
 # Built-in Rating Sources Silo provides without a manifest declaration.
-BUILTIN_SOURCES: tuple[ManifestSource, ...] = (
-    ManifestSource(id="imdb", name="IMDb", scale=10.0, percent=False),
-    ManifestSource(id="tmdb", name="TMDB", scale=10.0, percent=False),
+# Both treat a 0 score as unrated in Silo's ratingsources.Build.
+# TMDB renders its own <img> logo in Silo, so only IMDb appears in SOURCE_SPECS.
+_BUILTIN_SOURCES: tuple[_ManifestSource, ...] = (
+    _ManifestSource(id="imdb", name="IMDb", scale=10.0, percent=False, zero_is_unrated=True),
+    _ManifestSource(id="tmdb", name="TMDB", scale=10.0, percent=False, zero_is_unrated=True),
 )
-# Built-in marks handled by SOURCE_SPECS (TMDB renders its own <img> logo in Silo).
-BUILTIN_MARKS: dict[str, str] = {
-    src.id: src.name for src in BUILTIN_SOURCES if src.id in SOURCE_SPECS
-}
 
 MC_TIER_COLORS: tuple[tuple[Tier, str], ...] = (
     (Tier.HIGH, "#00CE7A"),
@@ -277,8 +280,8 @@ MC_TIER_COLORS: tuple[tuple[Tier, str], ...] = (
 _SVG_SAFE_CHARS = " !'()*+,-./:;=?@[]^_`~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 
-def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, ManifestSource]:
-    """Read declared rating_sources {id: ManifestSource} from manifest.json."""
+def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, _ManifestSource]:
+    """Read declared rating_sources {id: _ManifestSource} from manifest.json."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     for capability in manifest.get("capabilities", []):
         if capability.get("type") != "metadata_provider.v1":
@@ -286,7 +289,7 @@ def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, ManifestSour
         raw_sources = capability.get("metadata", {}).get("rating_sources")
         if not isinstance(raw_sources, list) or not raw_sources:
             raise ValueError(f"{manifest_path}: capability has no rating_sources")
-        declared: dict[str, ManifestSource] = {}
+        declared: dict[str, _ManifestSource] = {}
         for entry in raw_sources:
             source_id = entry.get("id")
             name = entry.get("name")
@@ -298,7 +301,7 @@ def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, ManifestSour
                 raise ValueError(f"{manifest_path}: rating_sources[{source_id!r}] has invalid scale {scale!r}")
             if source_id in declared:
                 raise ValueError(f"{manifest_path}: duplicate rating_sources id {source_id!r}")
-            declared[source_id] = ManifestSource(
+            declared[source_id] = _ManifestSource(
                 id=source_id,
                 name=name,
                 scale=float(scale),
@@ -308,58 +311,44 @@ def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, ManifestSour
     raise ValueError(f"{manifest_path}: no metadata_provider.v1 capability found")
 
 
-def _build_tier_rule(manifest_path: Path, src: ManifestSource, scheme: TierScheme) -> TierRule:
+def _build_tiers(manifest_path: Path, src: _ManifestSource, scheme: TierScheme) -> tuple[tuple[int | float, Tier], ...]:
     if scheme is TierScheme.RT:
         if not src.percent or src.scale != 100:
             raise ValueError(
                 f"{manifest_path}: rating_sources[{src.id!r}] must use percent=true and scale=100"
             )
-        return TierRule(percent=True, max_value=100, tiers=((60, Tier.FRESH), (0, Tier.ROTTEN)))
+        return ((60, Tier.FRESH), (0, Tier.ROTTEN))
     if scheme is TierScheme.METACRITIC:
         if src.percent:
             raise ValueError(
                 f"{manifest_path}: rating_sources[{src.id!r}] must not use percent=true"
             )
-        return TierRule(
-            percent=False,
-            max_value=_json_number(src.scale),
-            tiers=(
-                (round(src.scale * 0.61, 4), Tier.HIGH),
-                (round(src.scale * 0.40, 4), Tier.MID),
-                (0, Tier.LOW),
-            ),
+        return (
+            (round(src.scale * 0.61, 4), Tier.HIGH),
+            (round(src.scale * 0.40, 4), Tier.MID),
+            (0, Tier.LOW),
         )
     raise ValueError(f"unknown tier scheme {scheme!r} for {src.id!r}")
 
 
-def resolve_source_formats(
-    manifest_path: Path = DEFAULT_MANIFEST,
-) -> dict[str, dict[str, object]]:
-    """Return {source_id: {name, scale, percent}} for built-ins and manifest rating_sources."""
-    declared = _load_manifest_rating_sources(manifest_path)
-    sources: dict[str, ManifestSource] = {src.id: src for src in BUILTIN_SOURCES}
-    for source_id, src in declared.items():
-        if source_id in sources:
-            raise ValueError(
-                f"{manifest_path}: rating_sources redeclares built-in id {source_id!r}"
-            )
-        sources[source_id] = src
-    return {source_id: src.to_format_json() for source_id, src in sources.items()}
+def _resolve_sources(manifest_path: Path) -> list[_ResolvedSource]:
+    """Read manifest.json once and return the validated built-in + declared catalog.
 
-
-def resolve_marks(
-    manifest_path: Path = DEFAULT_MANIFEST,
-) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, object]]]:
-    """Return (mark_name -> source_id, labelled_source_id -> suffix_text, source_id -> tier_rule).
-
-    Validates that every declared Rating Source in manifest.json has a logo in
-    SOURCE_SPECS, no stale mappings or duplicate display names exist, labelled
-    sources keep their brand prefix, and tiered sources declare valid scales
-    and percent flags.
+    Enforces that no built-in ID is redeclared, every declared Rating Source has
+    a matching SOURCE_SPECS entry (and vice versa), no display names collide
+    across built-in or declared sources, labelled sources keep their brand
+    prefix, and tiered sources declare valid scales and percent flags.
     """
     declared = _load_manifest_rating_sources(manifest_path)
 
-    expected_declared = set(SOURCE_SPECS) - set(BUILTIN_MARKS)
+    builtin_ids = {src.id for src in _BUILTIN_SOURCES}
+    redeclared = sorted(set(declared) & builtin_ids)
+    if redeclared:
+        raise ValueError(
+            f"{manifest_path}: rating_sources redeclares built-in id(s) {redeclared}"
+        )
+
+    expected_declared = set(SOURCE_SPECS) - builtin_ids
     unknown = sorted(set(declared) - expected_declared)
     if unknown:
         raise ValueError(
@@ -372,44 +361,53 @@ def resolve_marks(
             f"{manifest_path}: build.py maps rating_sources IDs absent from manifest: {missing}"
         )
 
-    marks: dict[str, str] = {}
-    suffixes: dict[str, str] = {}
-    tier_rules: dict[str, dict[str, object]] = {}
+    resolved: list[_ResolvedSource] = []
     seen_names: dict[str, str] = {}
 
-    for source_id, mark_name in BUILTIN_MARKS.items():
-        seen_names[mark_name] = source_id
-        marks[mark_name] = source_id
-
-    for source_id, src in declared.items():
+    for src in (*_BUILTIN_SOURCES, *declared.values()):
         if src.name in seen_names:
             raise ValueError(
-                f"{manifest_path}: duplicate mark display name {src.name!r} "
-                f"(shared by {seen_names[src.name]!r} and {source_id!r})"
+                f"{manifest_path}: duplicate display name {src.name!r} "
+                f"(shared by {seen_names[src.name]!r} and {src.id!r})"
             )
-        seen_names[src.name] = source_id
+        seen_names[src.name] = src.id
 
-        spec = SOURCE_SPECS[source_id]
-        marks[src.name] = source_id
+        spec = SOURCE_SPECS.get(src.id)
+        label_suffix: str | None = None
+        tiers: tuple[tuple[int | float, Tier], ...] = ()
 
-        if spec.label_prefix is not None:
-            prefix = spec.label_prefix
-            if not src.name.startswith(prefix) or len(src.name) <= len(prefix):
-                raise ValueError(
-                    f"{manifest_path}: rating_sources[{source_id!r}] has name {src.name!r}, "
-                    f"expected it to start with logo prefix {prefix!r} followed by a suffix"
-                )
-            suffix = src.name[len(prefix):].strip()
-            if not suffix:
-                raise ValueError(
-                    f"{manifest_path}: rating_sources[{source_id!r}] has blank suffix after {prefix!r}"
-                )
-            suffixes[source_id] = suffix
+        if spec is not None:
+            if spec.label_prefix is not None:
+                prefix = spec.label_prefix
+                if not src.name.startswith(prefix) or len(src.name) <= len(prefix):
+                    raise ValueError(
+                        f"{manifest_path}: rating_sources[{src.id!r}] has name {src.name!r}, "
+                        f"expected it to start with logo prefix {prefix!r} followed by a suffix"
+                    )
+                suffix = src.name[len(prefix):].strip()
+                if not suffix:
+                    raise ValueError(
+                        f"{manifest_path}: rating_sources[{src.id!r}] has blank suffix after {prefix!r}"
+                    )
+                label_suffix = suffix
 
-        if spec.tier_scheme is not None:
-            tier_rules[source_id] = _build_tier_rule(manifest_path, src, spec.tier_scheme).to_json()
+            if spec.tier_scheme is not None:
+                tiers = _build_tiers(manifest_path, src, spec.tier_scheme)
 
-    return marks, suffixes, tier_rules
+        resolved.append(
+            _ResolvedSource(
+                id=src.id,
+                name=src.name,
+                scale=src.scale,
+                percent=src.percent,
+                zero_is_unrated=src.zero_is_unrated,
+                spec=spec,
+                label_suffix=label_suffix,
+                tiers=tiers,
+            )
+        )
+
+    return resolved
 
 
 def _strip_metadata_and_ws(elem: ET.Element) -> None:
@@ -456,16 +454,29 @@ def _css_string_literal(text: str) -> str:
     return f'"{escaped}"'
 
 
-def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
-    uris = {key: _prepare_svg(logos_dir, asset) for key, asset in LOGO_ASSETS.items()}
-    ratios = {key: _fmt_num(asset.aspect_ratio) for key, asset in LOGO_ASSETS.items()}
+def _build_css(logos_dir: Path, resolved: list[_ResolvedSource]) -> str:
+    logo_sources = [src for src in resolved if src.spec is not None]
+
+    referenced_assets: set[str] = set()
+    for src in logo_sources:
+        assert src.spec is not None
+        referenced_assets.add(src.spec.logo)
+        for _, logo_key in src.spec.tier_logos:
+            referenced_assets.add(logo_key)
+
+    unused_assets = sorted(set(LOGO_ASSETS) - referenced_assets)
+    if unused_assets:
+        raise ValueError(f"build.py declares unused LOGO_ASSETS entries: {unused_assets}")
+
+    uris = {key: _prepare_svg(logos_dir, LOGO_ASSETS[key]) for key in LOGO_ASSETS if key in referenced_assets}
+    ratios = {key: _fmt_num(LOGO_ASSETS[key].aspect_ratio) for key in LOGO_ASSETS if key in referenced_assets}
 
     wordmark_md, wordmark_sm = WORDMARK_HEIGHTS
     icon_md, icon_sm = ICON_HEIGHTS
 
-    wordmark_ids = [sid for sid, spec in SOURCE_SPECS.items() if spec.wordmark]
-    labelled_ids = [sid for sid, spec in SOURCE_SPECS.items() if spec.label_prefix is not None]
-    colored_score_ids = [sid for sid, spec in SOURCE_SPECS.items() if spec.colors_score]
+    wordmark_ids = [src.id for src in logo_sources if src.spec is not None and src.spec.wordmark]
+    labelled = [src for src in logo_sources if src.label_suffix is not None]
+    colored_score_ids = [src.id for src in logo_sources if src.spec is not None and src.spec.colors_score]
 
     def _label_sel(sid: str, size_attr: str = "") -> str:
         return f'[data-srl-source="{sid}"]{size_attr}:not([data-srl-tier]) > span:first-child::after'
@@ -496,20 +507,21 @@ def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
 }""",
     ]
 
-    if labelled_ids:
+    if labelled:
         blocks.append(
-            ",\n".join(_label_sel(sid) for sid in labelled_ids)
+            ",\n".join(_label_sel(src.id) for src in labelled)
             + " {\n  margin-inline-start: 0.25rem;\n  font-size: 0.8125rem;\n  line-height: 1;\n  letter-spacing: -0.025em;\n}"
         )
         blocks.append(
-            ",\n".join(_label_sel(sid, '[data-srl-size="sm"]') for sid in labelled_ids)
+            ",\n".join(_label_sel(src.id, '[data-srl-size="sm"]') for src in labelled)
             + " {\n  font-size: 0.75rem;\n}"
         )
 
     # Group base logo rules by asset key so shared assets (e.g. rt_brand) embed once.
     by_logo: dict[str, list[str]] = {}
-    for sid, spec in SOURCE_SPECS.items():
-        by_logo.setdefault(spec.logo, []).append(sid)
+    for src in logo_sources:
+        assert src.spec is not None
+        by_logo.setdefault(src.spec.logo, []).append(src.id)
 
     for logo_key, sids in by_logo.items():
         blocks.append(
@@ -517,18 +529,20 @@ def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
             + f' {{\n  --srl-ar: {ratios[logo_key]};\n  --srl-img: url("{uris[logo_key]}");\n}}'
         )
 
-    for sid, spec in SOURCE_SPECS.items():
-        for tier, logo_key in spec.tier_logos:
+    for src in logo_sources:
+        assert src.spec is not None
+        for tier, logo_key in src.spec.tier_logos:
             blocks.append(
-                f'[data-srl-source="{sid}"][data-srl-tier="{tier.value}"] > span:first-child {{\n'
+                f'[data-srl-source="{src.id}"][data-srl-tier="{tier.value}"] > span:first-child {{\n'
                 f'  --srl-ar: {ratios[logo_key]};\n'
                 f'  --srl-img: url("{uris[logo_key]}");\n}}'
             )
 
-    for sid in labelled_ids:
-        lit = _css_string_literal(suffixes[sid])
+    for src in labelled:
+        assert src.label_suffix is not None
+        lit = _css_string_literal(src.label_suffix)
         blocks.append(
-            f"{_label_sel(sid)} {{\n  content: {lit};\n  content: {lit} / \"\";\n}}"
+            f"{_label_sel(src.id)} {{\n  content: {lit};\n  content: {lit} / \"\";\n}}"
         )
 
     if colored_score_ids:
@@ -544,19 +558,15 @@ def _build_css(logos_dir: Path, suffixes: dict[str, str]) -> str:
 
 def _render_runtime(
     runtime_template_path: Path,
-    marks: dict[str, str],
-    tier_rules: dict[str, dict[str, object]],
-    source_formats: dict[str, dict[str, object]],
+    resolved: list[_ResolvedSource],
     css: str,
 ) -> str:
     template = Path(runtime_template_path).read_text(encoding="utf-8")
+    catalog = {src.id: src.to_runtime_json() for src in resolved}
     css_lines = json.dumps(css.splitlines(), ensure_ascii=True, indent=2)
-    indented_css_lines = css_lines.replace("\n", "\n    ")
     replacements = {
-        "__MARKS_JSON__": json.dumps(marks, ensure_ascii=True, indent=2).replace("\n", "\n  "),
-        "__TIER_RULES_JSON__": json.dumps(tier_rules, ensure_ascii=True, indent=2).replace("\n", "\n  "),
-        "__SOURCE_FORMATS_JSON__": json.dumps(source_formats, ensure_ascii=True, indent=2).replace("\n", "\n  "),
-        "__CSS_LINES_JSON__": indented_css_lines,
+        "__RATING_SOURCES_JSON__": json.dumps(catalog, ensure_ascii=True, indent=2).replace("\n", "\n  "),
+        "__CSS_LINES_JSON__": css_lines.replace("\n", "\n    "),
     }
     for placeholder, value in replacements.items():
         if placeholder not in template:
@@ -571,10 +581,9 @@ def build_js(
     runtime_template_path: Path = DEFAULT_RUNTIME_TEMPLATE,
 ) -> str:
     """Render the complete self-contained extras/silo-rating-logos.js."""
-    marks, suffixes, tier_rules = resolve_marks(manifest_path)
-    source_formats = resolve_source_formats(manifest_path)
-    css = _build_css(logos_dir, suffixes)
-    body = _render_runtime(runtime_template_path, marks, tier_rules, source_formats, css)
+    resolved = _resolve_sources(manifest_path)
+    css = _build_css(logos_dir, resolved)
+    body = _render_runtime(runtime_template_path, resolved, css)
 
     header = f"""// ==UserScript==
 // @name         Silo Rating Logos (MDBList Ratings Plus)
