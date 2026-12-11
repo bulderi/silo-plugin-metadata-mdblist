@@ -9,7 +9,7 @@ A metadata provider ranked above this plugin in Silo's library chain that resolv
 _Avoid_: Upstream provider, main provider
 
 **External ID**:
-A third-party catalog identifier (`tmdb` or `imdb`) resolved by a **Primary Provider** and used to run a **Lookup**.
+A third-party catalog identifier (`tmdb`, `imdb`, or `tvdb` for series) resolved by a **Primary Provider** and used to run a **Lookup**.
 _Avoid_: Provider ID, media ID (when speaking across the domain)
 
 **Lookup**:

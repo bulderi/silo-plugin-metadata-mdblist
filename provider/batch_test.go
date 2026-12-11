@@ -22,6 +22,12 @@ func movieBody(imdbID string, tmdbID int, imdbRating float64) string {
 		imdbID, tmdbID, imdbRating)
 }
 
+// showBody is a minimal show answer carrying IMDb, TMDB, and TVDB IDs.
+func showBody(imdbID string, tmdbID, tvdbID int, imdbRating float64) string {
+	return fmt.Sprintf(`{"type":"show","ids":{"imdb":%q,"tmdb":%d,"tvdb":%d},"ratings":[{"source":"imdb","value":%v}]}`,
+		imdbID, tmdbID, tvdbID, imdbRating)
+}
+
 // batchMovieBodies builds a JSON array of movieBody answers for a batch of
 // tt-prefixed IMDb IDs.
 func batchMovieBodies(ids []any) string {
@@ -39,11 +45,18 @@ type metadataOutcome struct {
 	err    error
 }
 
-// lookupAll runs GetMetadata lookups concurrently, as the host's match workers do.
+// lookupAll runs GetMetadata lookups concurrently for movies, as the host's
+// match workers do.
 func lookupAll(t *testing.T, client *provider.Client, idProvider string, ids ...string) map[string]*provider.Result {
 	t.Helper()
+	return lookupAllForType(t, client, "movie", idProvider, ids...)
+}
 
-	outcomes := lookupAllOutcomes(client, idProvider, ids...)
+// lookupAllForType runs GetMetadata lookups concurrently for the given content type.
+func lookupAllForType(t *testing.T, client *provider.Client, contentType, idProvider string, ids ...string) map[string]*provider.Result {
+	t.Helper()
+
+	outcomes := lookupAllOutcomesForType(client, contentType, idProvider, ids...)
 	answers := make(map[string]*provider.Result, len(ids))
 	for id, outcome := range outcomes {
 		if outcome.err != nil {
@@ -55,9 +68,15 @@ func lookupAll(t *testing.T, client *provider.Client, idProvider string, ids ...
 	return answers
 }
 
-// lookupAllOutcomes runs lookups concurrently and returns each one's answer or
-// error, for batches where some lookups are expected to fail.
+// lookupAllOutcomes runs movie lookups concurrently and returns each one's
+// answer or error, for batches where some lookups are expected to fail.
 func lookupAllOutcomes(client *provider.Client, idProvider string, ids ...string) map[string]metadataOutcome {
+	return lookupAllOutcomesForType(client, "movie", idProvider, ids...)
+}
+
+// lookupAllOutcomesForType runs lookups concurrently for contentType and
+// returns each one's answer or error.
+func lookupAllOutcomesForType(client *provider.Client, contentType, idProvider string, ids ...string) map[string]metadataOutcome {
 	var mu sync.Mutex
 	outcomes := make(map[string]metadataOutcome, len(ids))
 	var wg sync.WaitGroup
@@ -65,7 +84,7 @@ func lookupAllOutcomes(client *provider.Client, idProvider string, ids ...string
 		wg.Go(func() {
 			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{idProvider: id},
-				ContentType: "movie",
+				ContentType: contentType,
 			})
 			mu.Lock()
 			outcomes[id] = metadataOutcome{result: result, err: err}
@@ -220,32 +239,77 @@ func TestUnmatchedBatchFallbackAbortsOnKeyRejected(t *testing.T) {
 	})
 }
 
-func TestBatchSendsTMDBIDsAsNumbers(t *testing.T) {
+func TestBatchSendsNumericIDsAsNumbers(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		transport := newScriptedTransport(func(recordedRequest) mockResponse {
-			return mockResponse{body: "[" + movieBody("tt0000001", 578, 8.1) + "," + movieBody("tt0000002", 1396, 9.5) + "]"}
+
+	tests := []struct {
+		name        string
+		contentType string
+		idProvider  string
+		wantPath    string
+		requestIDs  []string
+		body        string
+		wantRatings map[string]float64 // -1 means expected nil result
+	}{
+		{
+			name:        "tmdb movie ids",
+			contentType: "movie",
+			idProvider:  "tmdb",
+			wantPath:    "/tmdb/movie/",
+			requestIDs:  []string{"578", "1396"},
+			body:        "[" + movieBody("tt0000001", 578, 8.1) + "," + movieBody("tt0000002", 1396, 9.5) + "]",
+			wantRatings: map[string]float64{"578": 8.1, "1396": 9.5},
+		},
+		{
+			// Answer out of order and omit one ID to prove correlation is by
+			// ids.tvdb rather than position.
+			name:        "tvdb show ids",
+			contentType: "series",
+			idProvider:  "tvdb",
+			wantPath:    "/tvdb/show/",
+			requestIDs:  []string{"81189", "99999", "121361"},
+			body:        "[" + showBody("tt0944947", 1399, 121361, 9.2) + "," + showBody("tt0903747", 1396, 81189, 9.5) + "]",
+			wantRatings: map[string]float64{"81189": 9.5, "99999": -1, "121361": 9.2},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+					if req.method != http.MethodPost {
+						return mockResponse{status: http.StatusTeapot}
+					}
+					return mockResponse{body: tt.body}
+				})
+				client := transport.client("test-key")
+
+				answers := lookupAllForType(t, client, tt.contentType, tt.idProvider, tt.requestIDs...)
+
+				requests := transport.seen()
+				if len(requests) != 1 {
+					t.Fatalf("made %d requests, want one batch", len(requests))
+				}
+				if got := requests[0].path; got != tt.wantPath {
+					t.Fatalf("batch path = %q, want %q", got, tt.wantPath)
+				}
+				if got, want := len(requests[0].ids), len(tt.requestIDs); got != want {
+					t.Fatalf("batch ids = %v, want %d requested IDs", requests[0].ids, want)
+				}
+				for _, id := range requests[0].ids {
+					if _, ok := id.(float64); !ok {
+						t.Fatalf("batch id %v is %T, want a JSON number", id, id)
+					}
+				}
+				for id, want := range tt.wantRatings {
+					if got := resultIMDB(answers[id]); got != want {
+						t.Fatalf("%s got rating %v, want %v", id, got, want)
+					}
+				}
+			})
 		})
-		client := transport.client("test-key")
-
-		answers := lookupAll(t, client, "tmdb", "578", "1396")
-
-		requests := transport.seen()
-		if len(requests) != 1 {
-			t.Fatalf("made %d requests, want one batch", len(requests))
-		}
-		for _, id := range requests[0].ids {
-			if _, ok := id.(float64); !ok {
-				t.Fatalf("batch id %v is %T, want a JSON number", id, id)
-			}
-		}
-		if got := resultIMDB(answers["578"]); got != 8.1 {
-			t.Fatalf("578 got rating %v, want 8.1", got)
-		}
-		if got := resultIMDB(answers["1396"]); got != 9.5 {
-			t.Fatalf("1396 got rating %v, want 9.5", got)
-		}
-	})
+	}
 }
 
 // TestLoneLookupUsesTheSingleRoute keeps the common case — one refresh at a
@@ -781,6 +845,24 @@ func TestBatchElementErrorsAreNotDroppedAsNotFound(t *testing.T) {
 		})
 	})
 
+	t.Run("per-element error object attributed by tvdb id fails only that show", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := newStaticTransport(http.StatusOK, "["+
+				showBody("tt0903747", 1396, 81189, 9.5)+","+
+				`{"ids":{"tvdb":121361},"error":"title error"}`+"]")
+			client := transport.client("test-key")
+
+			outcomes := lookupAllOutcomesForType(client, "series", "tvdb", "81189", "121361")
+			if outcomes["81189"].err != nil || resultIMDB(outcomes["81189"].result) != 9.5 {
+				t.Fatalf("81189 = (%+v, %v), want valid sibling result", outcomes["81189"].result, outcomes["81189"].err)
+			}
+			if outcomes["121361"].result != nil || !errors.Is(outcomes["121361"].err, provider.ErrUnusableAnswer) {
+				t.Fatalf("121361 = (%+v, %v), want ErrUnusableAnswer", outcomes["121361"].result, outcomes["121361"].err)
+			}
+		})
+	})
+
 	t.Run("unattributable non-object element falls back to single lookup without re-asking answered or explicit not-found siblings", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
@@ -870,29 +952,71 @@ func TestBatch429PausesTheClient(t *testing.T) {
 	})
 }
 
-// TestBatchMatchesCanonicalStringTMDBID ensures string TMDB IDs in batch
-// answers (including leading zeros and whitespace) canonicalize through the
-// same External ID rule as requests rather than triggering single fallbacks.
-func TestBatchMatchesCanonicalStringTMDBID(t *testing.T) {
+// TestBatchMatchesCanonicalStringNumericIDs ensures string TMDB and TVDB IDs in
+// batch answers (including leading zeros and whitespace) canonicalize through
+// the same External ID rule as requests rather than triggering single
+// fallbacks.
+func TestBatchMatchesCanonicalStringNumericIDs(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		transport := newStaticTransport(http.StatusOK, `[`+
-			`{"type":"movie","ids":{"imdb":"tt0073195","tmdb":" 0578 "},"ratings":[{"source":"imdb","value":8.1}]},`+
-			`{"type":"movie","ids":{"imdb":"tt0903747","tmdb":"001396"},"ratings":[{"source":"imdb","value":9.5}]`+
-			`}]`)
-		client := transport.client("test-key")
 
-		answers := lookupAll(t, client, "tmdb", "0578", "1396")
-		if got := len(transport.seen()); got != 1 {
-			t.Fatalf("made %d requests, want 1 batch with no fallback GETs", got)
-		}
-		if got := resultIMDB(answers["0578"]); got != 8.1 {
-			t.Fatalf("0578 rating = %v, want 8.1", got)
-		}
-		if got := resultIMDB(answers["1396"]); got != 9.5 {
-			t.Fatalf("1396 rating = %v, want 9.5", got)
-		}
-	})
+	tests := []struct {
+		name        string
+		contentType string
+		idProvider  string
+		body        string
+		firstID     string
+		firstIMDB   float64
+		secondID    string
+		secondIMDB  float64
+	}{
+		{
+			name:        "tmdb movie ids",
+			contentType: "movie",
+			idProvider:  "tmdb",
+			body: `[` +
+				`{"type":"movie","ids":{"imdb":"tt0073195","tmdb":" 0578 "},"ratings":[{"source":"imdb","value":8.1}]},` +
+				`{"type":"movie","ids":{"imdb":"tt0903747","tmdb":"001396"},"ratings":[{"source":"imdb","value":9.5}]` +
+				`}]`,
+			firstID:    "0578",
+			firstIMDB:  8.1,
+			secondID:   "1396",
+			secondIMDB: 9.5,
+		},
+		{
+			name:        "tvdb show ids",
+			contentType: "series",
+			idProvider:  "tvdb",
+			body: `[` +
+				`{"type":"show","ids":{"imdb":"tt0903747","tvdb":" 081189 "},"ratings":[{"source":"imdb","value":9.5}]},` +
+				`{"type":"show","ids":{"imdb":"tt0944947","tvdb":"00121361"},"ratings":[{"source":"imdb","value":9.2}]` +
+				`}]`,
+			firstID:    "081189",
+			firstIMDB:  9.5,
+			secondID:   "121361",
+			secondIMDB: 9.2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				transport := newStaticTransport(http.StatusOK, tt.body)
+				client := transport.client("test-key")
+
+				answers := lookupAllForType(t, client, tt.contentType, tt.idProvider, tt.firstID, tt.secondID)
+				if got := len(transport.seen()); got != 1 {
+					t.Fatalf("made %d requests, want 1 batch with no fallback GETs", got)
+				}
+				if got := resultIMDB(answers[tt.firstID]); got != tt.firstIMDB {
+					t.Fatalf("%s rating = %v, want %v", tt.firstID, got, tt.firstIMDB)
+				}
+				if got := resultIMDB(answers[tt.secondID]); got != tt.secondIMDB {
+					t.Fatalf("%s rating = %v, want %v", tt.secondID, got, tt.secondIMDB)
+				}
+			})
+		})
+	}
 }
 
 // TestInBandQuotaErrorOnBatchWithMistypedSiblingField verifies that a mistyped
@@ -1072,6 +1196,120 @@ func TestFailedFallbackInHalfDoesNotLowerBatchLimit(t *testing.T) {
 		next := transport.seen()[beforeNext:]
 		if len(next) != 1 || len(next[0].ids) != 4 {
 			t.Fatalf("next burst requests = %+v, want one batch of 4", next)
+		}
+	})
+}
+
+// TestUnmatchedTVDBBatchAnswerFallsBackToSingleLookups verifies that an
+// unmatchable ids.tvdb (including mistyped or unknown values) in a TVDB batch
+// falls back to single GET /tvdb/show/{id} lookups only for unanswered IDs.
+func TestUnmatchedTVDBBatchAnswerFallsBackToSingleLookups(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.method == http.MethodGet {
+				if req.path == "/tvdb/show/121361" {
+					return mockResponse{body: showBody("tt0944947", 1399, 121361, 9.2)}
+				}
+				return mockResponse{status: http.StatusNotFound}
+			}
+			return mockResponse{body: "[" +
+				showBody("tt0903747", 1396, 81189, 9.5) + "," +
+				`{"type":"show","ids":{"tvdb":true},"ratings":[{"source":"imdb","value":9.2}]},` +
+				`{"ids":{"tvdb":99999},"response":false}` + "]"}
+		})
+		client := transport.client("test-key")
+
+		answers := lookupAllForType(t, client, "series", "tvdb", "81189", "121361", "99999")
+
+		if got := resultIMDB(answers["81189"]); got != 9.5 {
+			t.Fatalf("81189 rating = %v, want 9.5 from batch", got)
+		}
+		if got := resultIMDB(answers["121361"]); got != 9.2 {
+			t.Fatalf("121361 rating = %v, want 9.2 from single fallback", got)
+		}
+		if answers["99999"] != nil {
+			t.Fatalf("99999 = %+v, want nil for explicit response:false", answers["99999"])
+		}
+		requests := transport.seen()
+		if len(requests) != 2 {
+			t.Fatalf("made %d requests %+v, want 1 batch POST and 1 fallback GET", len(requests), requests)
+		}
+		if requests[1].method != http.MethodGet || requests[1].path != "/tvdb/show/121361" {
+			t.Fatalf("fallback request = %s %s, want GET /tvdb/show/121361", requests[1].method, requests[1].path)
+		}
+	})
+}
+
+// TestTVDBAndTMDBShowLookupsUseSeparateBatchRoutes ensures concurrent series
+// lookups using TMDB and TVDB IDs batch separately on their own routes.
+func TestTVDBAndTMDBShowLookupsUseSeparateBatchRoutes(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			switch req.path {
+			case "/tmdb/show/":
+				return mockResponse{body: "[" +
+					showBody("tt0903747", 1396, 81189, 9.5) + "," +
+					showBody("tt0944947", 1399, 121361, 9.2) + "]"}
+			case "/tvdb/show/":
+				return mockResponse{body: "[" +
+					showBody("tt0411008", 4607, 73739, 8.3) + "," +
+					showBody("tt0306414", 1438, 79126, 9.3) + "]"}
+			default:
+				return mockResponse{status: http.StatusNotFound}
+			}
+		})
+		client := transport.client("test-key")
+
+		type lookupCase struct {
+			idProvider string
+			id         string
+			wantIMDB   float64
+		}
+		cases := []lookupCase{
+			{idProvider: "tmdb", id: "1396", wantIMDB: 9.5},
+			{idProvider: "tmdb", id: "1399", wantIMDB: 9.2},
+			{idProvider: "tvdb", id: "73739", wantIMDB: 8.3},
+			{idProvider: "tvdb", id: "79126", wantIMDB: 9.3},
+		}
+
+		results := make([]*provider.Result, len(cases))
+		errs := make([]error, len(cases))
+		var wg sync.WaitGroup
+		for i, tc := range cases {
+			wg.Go(func() {
+				results[i], errs[i] = client.GetMetadata(context.Background(), provider.Request{
+					ExternalIDs: map[string]string{tc.idProvider: tc.id},
+					ContentType: "series",
+				})
+			})
+		}
+		wg.Wait()
+		synctest.Wait()
+
+		for i, tc := range cases {
+			if errs[i] != nil {
+				t.Fatalf("%s %s returned error: %v", tc.idProvider, tc.id, errs[i])
+			}
+			if got := resultIMDB(results[i]); got != tc.wantIMDB {
+				t.Fatalf("%s %s rating = %v, want %v", tc.idProvider, tc.id, got, tc.wantIMDB)
+			}
+		}
+
+		requests := transport.seen()
+		if len(requests) != 2 {
+			t.Fatalf("made %d requests %+v, want 2 separate route batches", len(requests), requests)
+		}
+		paths := map[string]bool{}
+		for _, req := range requests {
+			if req.method != http.MethodPost {
+				t.Fatalf("request %+v was not POST", req)
+			}
+			paths[req.path] = true
+		}
+		if !paths["/tmdb/show/"] || !paths["/tvdb/show/"] {
+			t.Fatalf("batch paths = %v, want /tmdb/show/ and /tvdb/show/", paths)
 		}
 	})
 }

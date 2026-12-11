@@ -9,9 +9,9 @@
 
 Adds Letterboxd, Metacritic, Roger Ebert and MyAnimeList ratings to Silo's
 title pages, with logos for the web app, and stores every other rating MDBList
-has, from the IMDb or TMDB ID your primary metadata provider already
-matched. It runs below TMDB in a library's metadata provider chain and fills
-only what TMDB left empty.
+has, from the IMDb or TMDB ID (or TVDB ID for series) your primary metadata
+provider already matched. It runs below TMDB in a library's metadata provider
+chain and fills only what TMDB left empty.
 
 ## Ratings
 
@@ -50,6 +50,9 @@ Checked against the official 0.5.2.
   sources this build declares in the web app, and lifts Silo's three-rating cap
   on web title pages so every enabled source appears (see
   [Rating logos](#rating-logos)).
+- **TVDB lookup fallback for series.** When a series lacks both TMDB and IMDb
+  IDs, the plugin falls back to its TVDB ID instead of skipping it. Movies still
+  require a TMDB or IMDb ID.
 - **Its own plugin.** Its plugin ID is `bulderi.mdblist-plus`, it has its
   own version numbers, and its links point to this fork, so Silo
   lists it under **Other sources**, separately from the official plugin.
@@ -111,8 +114,8 @@ plugin.
   on web title pages (see [Rating logos](#rating-logos)); native Apple and
   Android clients still follow the server's three-rating limit.
 - **It never identifies a title.** It looks titles up by the IMDb or TMDB ID
-  another provider matched, and returns nothing without one. Its search always
-  returns no results.
+  another provider matched (or the TVDB ID for series), and returns nothing
+  without one. Its search always returns no results.
 - **It only fills blanks.** Silo keeps the first provider's value for each
   field. Keywords and countries are never sent, because Silo adds list fields
   from every provider together instead of filling a blank.
@@ -258,7 +261,7 @@ Clearing `Accept-Encoding` only on HTML routes lets `sub_filter` match
 
 - **Plugin ID:** `bulderi.mdblist-plus`
 - **Capability:** `metadata_provider.v1`, id `mdblist`, with
-  `lookup_provider_ids: ["imdb", "tmdb"]` and `bulk_lookup_limit: 100`
+  `lookup_provider_ids: ["imdb", "tmdb", "tvdb"]` and `bulk_lookup_limit: 100`
 - Builds against `silo-plugin-sdk` v0.35.0 and starts through
   `runtime.ServeManifestWithOptions`, which validates the manifest, stamps the
   version and the binary's checksum, and answers `plugin manifest`.
@@ -333,12 +336,13 @@ MDBList meters requests per day (1000 free, then 10k, 25k, 100k, and 250k by
 paid tier, resetting at 00:00 UTC) and caps every tier at 1000 reads per fixed
 five-minute window.
 
-- **Batching.** Lookups for the same route (IMDb or TMDB, movie or show) that
-  arrive within 250 ms go out as one request to MDBList's batch endpoint, up to
-  100 IDs. A lookup with no partner uses the single-title request. If MDBList
-  refuses a batch, the plugin retries it in halves and, when both halves go
-  through, remembers the smaller limit for that route. TMDB IDs are preferred
-  because the batch endpoint's schema types IDs as integers.
+- **Batching.** Lookups for the same route (TMDB or IMDb for movies and shows,
+  or TVDB for shows) that arrive within 250 ms go out as one request to
+  MDBList's batch endpoint, up to 100 IDs. A lookup with no partner uses the
+  single-title request. If MDBList refuses a batch, the plugin retries it in
+  halves and, when both halves go through, remembers the smaller limit for that
+  route. Lookups prefer TMDB (whose integer IDs match the batch endpoint's
+  schema), fall back to IMDb, and use TVDB only for shows that lack both.
 - **Quota pause.** After a 429 the plugin sends nothing until `Retry-After`,
   or 00:00 UTC for the daily quota. After `X-RateLimit-Remaining: 0` it pauses
   until `X-RateLimit-Reset`. Saving a different API key lifts the pause.

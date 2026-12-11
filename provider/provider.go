@@ -22,18 +22,19 @@ func (r route) label() string {
 
 // GetMetadata enriches an item another provider already identified.
 //
-// It returns (nil, nil) when the request carries no imdb or tmdb ID, when the
-// item type is one MDBList does not cover, and when MDBList has nothing to
-// say. It returns an error, wrapping one of the sentinels in errors.go, when
-// MDBList could not answer: no key, a rejected key, a spent quota, an outage,
-// or an unusable answer; and when the caller's context ends.
+// It returns (nil, nil) when the request carries no usable lookup ID (tmdb or
+// imdb, plus tvdb for shows), when the item type is one MDBList does not cover,
+// and when MDBList has nothing to say. It returns an error, wrapping one of the
+// sentinels in errors.go, when MDBList could not answer: no key, a rejected
+// key, a spent quota, an outage, or an unusable answer; and when the caller's
+// context ends.
 func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) {
 	mediaType, ok := mdblistMediaType(req.ContentType)
 	if !ok {
 		return nil, nil
 	}
 
-	idProvider, externalID, ok := lookupID(req.ExternalIDs)
+	idProvider, externalID, ok := lookupID(req.ExternalIDs, mediaType)
 	if !ok {
 		// Nothing upstream resolved. This plugin never searches, so there is
 		// no fallback path from here.
@@ -51,18 +52,24 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 	return resultFromResponse(response, mediaType), nil
 }
 
-// lookupID picks the ID to query MDBList with. TMDB comes first because
-// MDBList's batch endpoint types its IDs as integers: a TMDB ID matches that
-// contract, while sending IMDb's tt-prefixed strings relies on behavior the
-// schema does not promise. Both routes answer the single-title lookup alike.
-// Keys are matched case- and whitespace-insensitively so callers do not have to
-// normalize map keys before calling GetMetadata.
-func lookupID(externalIDs map[string]string) (idProvider, externalID string, ok bool) {
-	if tmdbID := findExternalID(externalIDs, "tmdb", normalizeTMDbID); tmdbID != "" {
+// lookupID picks the External ID to query MDBList with. TMDB comes first
+// because MDBList's batch endpoint types its IDs as integers: a TMDB ID matches
+// that contract, while sending IMDb's tt-prefixed strings relies on behavior
+// the schema does not promise. IMDb comes second, and TVDB is a show-only
+// fallback for series that lack both TMDB and IMDb IDs; movies never query by
+// TVDB. Keys are matched case- and whitespace-insensitively so callers do not
+// have to normalize map keys before calling GetMetadata.
+func lookupID(externalIDs map[string]string, mediaType string) (idProvider, externalID string, ok bool) {
+	if tmdbID := findExternalID(externalIDs, "tmdb", normalizeNumericID); tmdbID != "" {
 		return "tmdb", tmdbID, true
 	}
 	if imdbID := findExternalID(externalIDs, "imdb", normalizeIMDbID); imdbID != "" {
 		return "imdb", imdbID, true
+	}
+	if mediaType == "show" {
+		if tvdbID := findExternalID(externalIDs, "tvdb", normalizeNumericID); tvdbID != "" {
+			return "tvdb", tvdbID, true
+		}
 	}
 	return "", "", false
 }
@@ -98,9 +105,10 @@ func normalizeIMDbID(value string) string {
 	return value
 }
 
-// normalizeTMDbID returns a TMDB ID in canonical decimal form, so "0578" and
-// "578" are one lookup and a batch answer's ids.tmdb matches the request.
-func normalizeTMDbID(value string) string {
+// normalizeNumericID returns a positive integer External ID (TMDB or TVDB) in
+// canonical decimal form, so "0578" and "578" are one lookup and a batch
+// answer's ids.tmdb or ids.tvdb matches the request.
+func normalizeNumericID(value string) string {
 	id, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
 	if err != nil || id == 0 {
 		return ""
@@ -109,11 +117,11 @@ func normalizeTMDbID(value string) string {
 }
 
 // encodeBatchIDs formats canonical External IDs for MDBList's batch request
-// body: TMDB IDs as JSON numbers, everything else as strings.
+// body: numeric IDs (TMDB and TVDB) as JSON numbers, everything else as strings.
 func encodeBatchIDs(r route, ids []string) []any {
 	encoded := make([]any, 0, len(ids))
 	for _, id := range ids {
-		if r.idProvider == "tmdb" {
+		if r.idProvider == "tmdb" || r.idProvider == "tvdb" {
 			if number, err := strconv.ParseUint(id, 10, 64); err == nil {
 				encoded = append(encoded, number)
 				continue
@@ -131,7 +139,9 @@ func answeredID(r route, response *mediaResponse) string {
 	case "imdb":
 		return normalizeIMDbID(response.IDs.IMDB)
 	case "tmdb":
-		return normalizeTMDbID(string(response.IDs.TMDB))
+		return normalizeNumericID(string(response.IDs.TMDB))
+	case "tvdb":
+		return normalizeNumericID(string(response.IDs.TVDB))
 	default:
 		return ""
 	}

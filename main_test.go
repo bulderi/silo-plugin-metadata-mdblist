@@ -226,84 +226,111 @@ func TestGetMetadataEndToEnd(t *testing.T) {
 
 func TestGetMetadataForSeriesEndToEnd(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		body := `{"title":"Breaking Bad","type":"show","certification":"TV-MA","commonsense":false,` +
-			`"age_rating":16,"ids":{"imdb":"tt0903747","tmdb":1396,"tvdb":81189},` +
-			`"year":2008,"released":"2008-01-20","runtime":2700,"status":"Ended","language":"en","country":"us",` +
-			`"ratings":[{"source":"imdb","value":9.5,"score":95},{"source":"tmdb","value":89,"score":89},` +
-			`{"source":"tomatoes","value":96,"score":96},{"source":"popcorn","value":97,"score":97}]}`
 
-		ms, api := newServers(http.StatusOK, body)
-		ms.client.SetAPIKey("k")
+	body := `{"title":"Breaking Bad","type":"show","certification":"TV-MA","commonsense":false,` +
+		`"age_rating":16,"ids":{"imdb":"tt0903747","tmdb":1396,"tvdb":81189},` +
+		`"year":2008,"released":"2008-01-20","runtime":2700,"status":"Ended","language":"en","country":"us",` +
+		`"ratings":[{"source":"imdb","value":9.5,"score":95},{"source":"tmdb","value":89,"score":89},` +
+		`{"source":"tomatoes","value":96,"score":96},{"source":"popcorn","value":97,"score":97}]}`
 
-		response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
-			ItemType:    "series",
-			ProviderIds: mustStruct(t, map[string]any{"tmdb": "1396"}),
+	tests := []struct {
+		name        string
+		providerIDs map[string]any
+		wantPath    string
+	}{
+		{
+			name:        "by tmdb id",
+			providerIDs: map[string]any{"tmdb": "1396"},
+			wantPath:    "/tmdb/show/1396",
+		},
+		{
+			name:        "by tvdb fallback id",
+			providerIDs: map[string]any{"tvdb": "81189"},
+			wantPath:    "/tvdb/show/81189",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ms, api := newServers(http.StatusOK, body)
+				ms.client.SetAPIKey("k")
+
+				response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
+					ItemType:    "series",
+					ProviderIds: mustStruct(t, tt.providerIDs),
+				})
+				synctest.Wait()
+				if err != nil {
+					t.Fatalf("GetMetadata() returned error: %v", err)
+				}
+
+				item := response.GetItem()
+				if item == nil {
+					t.Fatal("GetMetadata() returned no item")
+				}
+
+				paths, _ := api.requests()
+				if want := []string{tt.wantPath}; !reflect.DeepEqual(paths, want) {
+					t.Fatalf("request paths = %v, want %v", paths, want)
+				}
+				if got, want := item.GetItemType(), "series"; got != want {
+					t.Fatalf("ItemType = %q, want %q", got, want)
+				}
+				if got, want := item.GetContentRating(), "TV-MA"; got != want {
+					t.Fatalf("ContentRating = %q, want %q", got, want)
+				}
+
+				wantRatings := map[string]any{
+					"imdb":        9.5,
+					"tmdb":        8.9,
+					"rt_critic":   float64(96),
+					"rt_audience": float64(97),
+					"sources": map[string]any{
+						"imdb":        map[string]any{"score": float64(95)},
+						"tmdb":        map[string]any{"score": float64(89)},
+						"rt_critic":   map[string]any{"score": float64(96)},
+						"rt_audience": map[string]any{"score": float64(97)},
+					},
+				}
+				if got := item.GetRatings().AsMap(); !reflect.DeepEqual(got, wantRatings) {
+					t.Fatalf("Ratings = %v, want %v", got, wantRatings)
+				}
+
+				// A show's first air date goes to first_air_date and its status
+				// through; its runtime is a whole-series figure, not per
+				// episode, so it stays out.
+				if got, want := item.GetFirstAirDate(), "2008-01-20"; got != want {
+					t.Fatalf("FirstAirDate = %q, want %q", got, want)
+				}
+				if got := item.GetReleaseDate(); got != "" {
+					t.Fatalf("ReleaseDate = %q, want empty for a show", got)
+				}
+				if got := item.GetRuntime(); got != 0 {
+					t.Fatalf("Runtime = %d, want 0 for a show", got)
+				}
+				if got, want := item.GetStatus(), "Ended"; got != want {
+					t.Fatalf("Status = %q, want %q", got, want)
+				}
+
+				wantMetadata := map[string]any{"advisory_age": float64(16), "advisory_source": "mdblist"}
+				if got := item.GetMetadata().AsMap(); !reflect.DeepEqual(got, wantMetadata) {
+					t.Fatalf("Metadata = %v, want %v", got, wantMetadata)
+				}
+
+				// The response carries imdb, tmdb, and tvdb IDs the request did
+				// not carry. Inventing them would give the host an unverified
+				// identity to persist and hand to lower-priority providers.
+				if got := item.GetProviderIds(); got != nil {
+					t.Fatalf("ProviderIds = %v, want none from an enrichment-only provider", got.AsMap())
+				}
+				if got := item.GetProviderId(); got != "" {
+					t.Fatalf("ProviderId = %q, want empty from an enrichment-only provider", got)
+				}
+			})
 		})
-		synctest.Wait()
-		if err != nil {
-			t.Fatalf("GetMetadata() returned error: %v", err)
-		}
-
-		item := response.GetItem()
-		if item == nil {
-			t.Fatal("GetMetadata() returned no item")
-		}
-
-		paths, _ := api.requests()
-		if want := []string{"/tmdb/show/1396"}; !reflect.DeepEqual(paths, want) {
-			t.Fatalf("request paths = %v, want %v", paths, want)
-		}
-		if got, want := item.GetItemType(), "series"; got != want {
-			t.Fatalf("ItemType = %q, want %q", got, want)
-		}
-		if got, want := item.GetContentRating(), "TV-MA"; got != want {
-			t.Fatalf("ContentRating = %q, want %q", got, want)
-		}
-
-		wantRatings := map[string]any{
-			"imdb":        9.5,
-			"tmdb":        8.9,
-			"rt_critic":   float64(96),
-			"rt_audience": float64(97),
-			"sources": map[string]any{
-				"imdb":        map[string]any{"score": float64(95)},
-				"tmdb":        map[string]any{"score": float64(89)},
-				"rt_critic":   map[string]any{"score": float64(96)},
-				"rt_audience": map[string]any{"score": float64(97)},
-			},
-		}
-		if got := item.GetRatings().AsMap(); !reflect.DeepEqual(got, wantRatings) {
-			t.Fatalf("Ratings = %v, want %v", got, wantRatings)
-		}
-
-		// A show's first air date goes to first_air_date and its status through;
-		// its runtime is a whole-series figure, not per episode, so it stays out.
-		if got, want := item.GetFirstAirDate(), "2008-01-20"; got != want {
-			t.Fatalf("FirstAirDate = %q, want %q", got, want)
-		}
-		if got := item.GetReleaseDate(); got != "" {
-			t.Fatalf("ReleaseDate = %q, want empty for a show", got)
-		}
-		if got := item.GetRuntime(); got != 0 {
-			t.Fatalf("Runtime = %d, want 0 for a show", got)
-		}
-		if got, want := item.GetStatus(), "Ended"; got != want {
-			t.Fatalf("Status = %q, want %q", got, want)
-		}
-
-		wantMetadata := map[string]any{"advisory_age": float64(16), "advisory_source": "mdblist"}
-		if got := item.GetMetadata().AsMap(); !reflect.DeepEqual(got, wantMetadata) {
-			t.Fatalf("Metadata = %v, want %v", got, wantMetadata)
-		}
-
-		// The response maps this series to imdb tt0903747 and tvdb 81189, neither
-		// of which the request carried. Inventing them would give the host an
-		// unverified identity to persist and to hand to lower-priority providers.
-		if got := item.GetProviderIds(); got != nil {
-			t.Fatalf("ProviderIds = %v, want none from an enrichment-only provider", got.AsMap())
-		}
-	})
+	}
 }
 
 // TestGetMetadataWithoutExternalIDReturnsEmpty is the enrichment-only contract
@@ -315,21 +342,45 @@ func TestGetMetadataWithoutExternalIDReturnsEmpty(t *testing.T) {
 	fixture := fixtureBody(t)
 	tests := []struct {
 		name        string
+		itemType    string
 		providerIDs *structpb.Struct
 	}{
-		{name: "nil provider ids struct", providerIDs: nil},
-		{name: "empty provider ids struct", providerIDs: &structpb.Struct{}},
+		{name: "nil provider ids struct", itemType: "movie", providerIDs: nil},
+		{name: "empty provider ids struct", itemType: "movie", providerIDs: &structpb.Struct{}},
 		{
-			name:        "only ids mdblist cannot be queried by",
+			name:        "movie with only tvdb and unsupported ids",
+			itemType:    "movie",
 			providerIDs: mustStruct(t, map[string]any{"tvdb": "81189", "plex": "abc"}),
 		},
 		{
+			name:        "movie with only a tvdb id",
+			itemType:    "movie",
+			providerIDs: mustStruct(t, map[string]any{"tvdb": "81189"}),
+		},
+		{
 			name:        "an imdb id missing its tt prefix",
+			itemType:    "movie",
 			providerIDs: mustStruct(t, map[string]any{"imdb": "0073195"}),
 		},
 		{
 			name:        "a non-numeric tmdb id",
+			itemType:    "movie",
 			providerIDs: mustStruct(t, map[string]any{"tmdb": "not-a-number"}),
+		},
+		{
+			name:        "series with only unsupported ids",
+			itemType:    "series",
+			providerIDs: mustStruct(t, map[string]any{"plex": "abc"}),
+		},
+		{
+			name:        "series with a non-numeric tvdb id",
+			itemType:    "series",
+			providerIDs: mustStruct(t, map[string]any{"tvdb": "not-a-number"}),
+		},
+		{
+			name:        "series with a zero tvdb id",
+			itemType:    "series",
+			providerIDs: mustStruct(t, map[string]any{"tvdb": "0"}),
 		},
 	}
 
@@ -341,7 +392,7 @@ func TestGetMetadataWithoutExternalIDReturnsEmpty(t *testing.T) {
 			ms.client.SetAPIKey("k")
 
 			response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
-				ItemType:    "movie",
+				ItemType:    tt.itemType,
 				ProviderIds: tt.providerIDs,
 			})
 			if err != nil {
@@ -732,7 +783,7 @@ func TestManifestContract(t *testing.T) {
 	if !ok {
 		t.Fatalf("capability metadata has no lookup_provider_ids list: %v", capabilityMetadata)
 	}
-	if want := []any{"imdb", "tmdb"}; !reflect.DeepEqual(lookupIDs, want) {
+	if want := []any{"imdb", "tmdb", "tvdb"}; !reflect.DeepEqual(lookupIDs, want) {
 		t.Fatalf("lookup_provider_ids = %v, want %v", lookupIDs, want)
 	}
 	// Silo's bulk enrichment pass keeps this many lookups in flight, so the

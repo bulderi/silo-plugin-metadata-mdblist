@@ -524,29 +524,45 @@ func TestGetMetadataWithoutUsableIDMakesNoRequest(t *testing.T) {
 
 	tests := []struct {
 		name        string
+		contentType string
 		externalIDs map[string]string
 	}{
 		{name: "no external ids at all", externalIDs: nil},
 		{name: "empty external ids", externalIDs: map[string]string{}},
-		{name: "only ids mdblist cannot be queried by", externalIDs: map[string]string{"tvdb": "81189", "plex": "abc"}},
+		{name: "movie with only tvdb and unsupported ids", contentType: "movie", externalIDs: map[string]string{"tvdb": "81189", "plex": "abc"}},
+		{name: "movie with only a valid tvdb id", contentType: "movie", externalIDs: map[string]string{"tvdb": "81189"}},
+		{name: "movie with malformed tmdb and imdb does not fall back to tvdb", contentType: "movie", externalIDs: map[string]string{"tmdb": "bad", "imdb": "bad", "tvdb": "81189"}},
 		{name: "imdb id missing its tt prefix", externalIDs: map[string]string{"imdb": "0073195"}},
 		{name: "imdb id that is only the prefix", externalIDs: map[string]string{"imdb": "tt"}},
 		{name: "imdb id with non-digits after the prefix", externalIDs: map[string]string{"imdb": "ttabc"}},
 		{name: "empty imdb id", externalIDs: map[string]string{"imdb": ""}},
 		{name: "non-numeric tmdb id", externalIDs: map[string]string{"tmdb": "not-a-number"}},
 		{name: "empty tmdb id", externalIDs: map[string]string{"tmdb": ""}},
+		{name: "series with only unsupported ids", contentType: "series", externalIDs: map[string]string{"plex": "abc"}},
+		{name: "series with non-numeric tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "not-a-number"}},
+		{name: "series with empty tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": ""}},
+		{name: "series with whitespace tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "   "}},
+		{name: "series with zero tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "0"}},
+		{name: "series with negative tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "-81189"}},
+		{name: "series with plus-signed tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "+81189"}},
+		{name: "series with prefixed tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "tvdb81189"}},
+		{name: "series with overflowing tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "18446744073709551616"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
+			contentType := tt.contentType
+			if contentType == "" {
+				contentType = "movie"
+			}
 			transport := newStaticTransport(http.StatusOK, jawsFixture(t))
 			client := transport.client("test-key")
 
 			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: tt.externalIDs,
-				ContentType: "movie",
+				ContentType: contentType,
 			})
 			if err != nil {
 				t.Fatalf("GetMetadata() returned error: %v", err)
@@ -575,7 +591,7 @@ func TestGetMetadataUnsupportedItemType(t *testing.T) {
 			client := transport.client("test-key")
 
 			result, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ExternalIDs: map[string]string{"imdb": "tt0073195", "tvdb": "81189"},
 				ContentType: itemType,
 			})
 			if err != nil {
@@ -680,6 +696,72 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 			externalIDs: map[string]string{"tmdb": "578", "TMDB": "999"},
 			itemType:    "movie",
 			wantPath:    "/tmdb/movie/578",
+		},
+		{
+			name:        "series falls back to tvdb when tmdb and imdb are missing",
+			externalIDs: map[string]string{"tvdb": "81189"},
+			itemType:    "series",
+			wantPath:    "/tvdb/show/81189",
+		},
+		{
+			name:        "show alias falls back to tvdb",
+			externalIDs: map[string]string{"tvdb": "81189"},
+			itemType:    "show",
+			wantPath:    "/tvdb/show/81189",
+		},
+		{
+			name:        "tv alias falls back to tvdb",
+			externalIDs: map[string]string{"tvdb": "81189"},
+			itemType:    "tv",
+			wantPath:    "/tvdb/show/81189",
+		},
+		{
+			name:        "series prefers tmdb over imdb and tvdb",
+			externalIDs: map[string]string{"imdb": "tt0903747", "tmdb": "1396", "tvdb": "81189"},
+			itemType:    "series",
+			wantPath:    "/tmdb/show/1396",
+		},
+		{
+			name:        "series prefers imdb over tvdb when tmdb is missing",
+			externalIDs: map[string]string{"imdb": "tt0903747", "tvdb": "81189"},
+			itemType:    "series",
+			wantPath:    "/imdb/show/tt0903747",
+		},
+		{
+			name:        "series with malformed tmdb falls back to imdb over tvdb",
+			externalIDs: map[string]string{"tmdb": "not-a-number", "imdb": "tt0903747", "tvdb": "81189"},
+			itemType:    "series",
+			wantPath:    "/imdb/show/tt0903747",
+		},
+		{
+			name:        "series with malformed tmdb and imdb falls back to tvdb",
+			externalIDs: map[string]string{"tmdb": "not-a-number", "imdb": "0903747", "tvdb": "81189"},
+			itemType:    "series",
+			wantPath:    "/tvdb/show/81189",
+		},
+		{
+			name:        "tvdb ids are sent in canonical decimal form",
+			externalIDs: map[string]string{"tvdb": " 081189 "},
+			itemType:    "series",
+			wantPath:    "/tvdb/show/81189",
+		},
+		{
+			name:        "mixed-case tvdb key is matched for series",
+			externalIDs: map[string]string{" TVDB ": "81189"},
+			itemType:    "series",
+			wantPath:    "/tvdb/show/81189",
+		},
+		{
+			name:        "exact lowercase tvdb key wins over mixed-case duplicate",
+			externalIDs: map[string]string{"tvdb": "81189", "TVDB": "99999"},
+			itemType:    "series",
+			wantPath:    "/tvdb/show/81189",
+		},
+		{
+			name:        "valid mixed-case tvdb key rescues malformed exact key",
+			externalIDs: map[string]string{"tvdb": "bad", "TVDB": "81189"},
+			itemType:    "series",
+			wantPath:    "/tvdb/show/81189",
 		},
 	}
 

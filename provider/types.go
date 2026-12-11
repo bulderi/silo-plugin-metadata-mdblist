@@ -93,15 +93,16 @@ func decodeMedia(data []byte, label string) (*mediaResponse, error) {
 }
 
 // mediaIDs is the response's "ids" object. MDBList types imdb as a string and
-// tmdb as a number (null when unknown), so tmdb is decoded leniently through
-// the same canonicalization lookupID uses.
+// tmdb and tvdb as numbers (null when unknown), so both numeric IDs are decoded
+// leniently through the same canonicalization lookupID uses.
 type mediaIDs struct {
 	IMDB string     `json:"imdb"`
 	TMDB flexibleID `json:"tmdb"`
+	TVDB flexibleID `json:"tvdb"`
 }
 
-// flexibleID accepts a JSON number or string and keeps its canonical TMDB
-// decimal text via normalizeTMDbID.
+// flexibleID accepts a JSON number or string and keeps its canonical positive
+// decimal text via normalizeNumericID.
 type flexibleID string
 
 func (id *flexibleID) UnmarshalJSON(data []byte) error {
@@ -112,7 +113,7 @@ func (id *flexibleID) UnmarshalJSON(data []byte) error {
 	}
 	var text string
 	if err := json.Unmarshal(data, &text); err == nil {
-		*id = flexibleID(normalizeTMDbID(text))
+		*id = flexibleID(normalizeNumericID(text))
 		return nil
 	}
 	var number json.Number
@@ -122,7 +123,7 @@ func (id *flexibleID) UnmarshalJSON(data []byte) error {
 		*id = ""
 		return nil
 	}
-	*id = flexibleID(normalizeTMDbID(number.String()))
+	*id = flexibleID(normalizeNumericID(number.String()))
 	return nil
 }
 

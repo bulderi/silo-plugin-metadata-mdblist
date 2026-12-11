@@ -1,8 +1,9 @@
 // Command plugin is the MDBList metadata provider for Silo.
 //
 // It is enrichment only. It never identifies an item: Search returns nothing,
-// and GetMetadata works purely from the IMDb or TMDB ID a higher-priority
-// provider already resolved. Run it below a primary provider such as TMDB.
+// and GetMetadata works purely from the TMDB or IMDb ID (or TVDB ID for
+// series) a higher-priority provider already resolved. Run it below a primary
+// provider such as TMDB.
 package main
 
 import (

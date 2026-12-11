@@ -11,7 +11,7 @@ const (
 
 // Request is one enrichment lookup. ExternalIDs carries the external IDs a
 // primary provider already resolved; this plugin never searches, so without an
-// imdb or tmdb entry there is nothing to look up.
+// imdb or tmdb entry (or a tvdb entry for shows) there is nothing to look up.
 type Request struct {
 	ExternalIDs map[string]string
 	ContentType string // "movie" or "series"
