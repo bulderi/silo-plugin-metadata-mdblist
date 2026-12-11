@@ -9,6 +9,17 @@ version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
 
+## 1.2.0 — 2026-12-11
+
+- Added TVDB as a show-only third lookup fallback after TMDB and IMDb, and
+  declared `"tvdb"` in `manifest.json`'s `lookup_provider_ids`. Series matched
+  in Silo with only a TVDB ID are now enriched via `GET /tvdb/show/{id}` and
+  `POST /tvdb/show/`, while movies continue to require a TMDB or IMDb ID.
+- Normalised TVDB IDs as positive integers alongside TMDB, encoded TVDB batch
+  IDs as JSON numbers to match MDBList's batch schema, and decoded `ids.tvdb`
+  leniently (numbers or strings) for batch correlation while keeping the
+  enrichment-only rule of never returning external IDs to Silo.
+
 ## 1.1.0 — 2026-12-10
 
 The plugin itself is unchanged from 1.0.3; this release updates the web rating
