@@ -369,6 +369,8 @@ test("tags all known rating sources with strict score tiers without mutating Rea
     ["Roger Ebert", "4.0", "sm", "rogerebert", "sm", null],
     ["MAL", "8.9", "md", "myanimelist", "md", null],
     ["MDBList", "86", "md", "mdblist", "md", null],
+    ["AniList", "85%", "md", "anilist", "md", null],
+    ["AniList", "87%", "sm", "anilist", "sm", null],
   ];
 
   const entries = cases.map(([name, score, size]) => {
@@ -383,8 +385,9 @@ test("tags all known rating sources with strict score tiers without mutating Rea
   const topCritics = makeRatingEntry("RT Top Critics", "95%");
   const imdbPro = makeRatingEntry("IMDb Pro", "9.0");
   const mcShort = makeRatingEntry("MC", "80");
+  const anilistPartial = makeRatingEntry("AniList Manga", "85%");
   const protoKey = makeRatingEntry("toString", "8.0");
-  for (const e of [tmdb, unknown, topCritics, imdbPro, mcShort, protoKey]) {
+  for (const e of [tmdb, unknown, topCritics, imdbPro, mcShort, anilistPartial, protoKey]) {
     body.appendChild(e.wrapper);
   }
 
@@ -411,7 +414,7 @@ test("tags all known rating sources with strict score tiers without mutating Rea
     assert.equal(scoreEl.textContent, score);
   });
 
-  for (const untouched of [tmdb, unknown, topCritics, imdbPro, mcShort, protoKey]) {
+  for (const untouched of [tmdb, unknown, topCritics, imdbPro, mcShort, anilistPartial, protoKey]) {
     assertUntagged(untouched.wrapper);
   }
 });
@@ -538,6 +541,7 @@ const ALL_CAPABILITY_SOURCES = [
   { source: "rogerebert", name: "Roger Ebert" },
   { source: "myanimelist", name: "MAL" },
   { source: "mdblist", name: "MDBList" },
+  { source: "anilist", name: "AniList" },
 ];
 
 test("expands >3 ratings in capability order with exact Silo formatting and tags them via MutationObserver", async () => {
@@ -560,6 +564,7 @@ test("expands >3 ratings in capability order with exact Silo formatting and tags
           ],
           // Deliberately out of order to prove output follows capabilities.sources order.
           rating_sources: [
+            { source: "anilist", score: 87.3, votes: 25000 },
             { source: "mdblist", score: 86.6 },
             { source: "myanimelist", score: 89, votes: 12000 },
             { source: "rogerebert", score: 87.5 },
@@ -591,7 +596,7 @@ test("expands >3 ratings in capability order with exact Silo formatting and tags
   const capRes = await window.fetch("/api/v2/capabilities/ratings");
   assert.equal(capRes.status, 200);
   const capJson = await capRes.json();
-  assert.equal(capJson.sources.length, 10);
+  assert.equal(capJson.sources.length, 11);
 
   // Fetch title detail: should reuse cached capabilities without a second capabilities call.
   const itemRes = await window.fetch("/api/v2/catalog/items/movie-123");
@@ -615,6 +620,7 @@ test("expands >3 ratings in capability order with exact Silo formatting and tags
     { source: "rogerebert", name: "Roger Ebert", score: 87.5, display: "3.5" },
     { source: "myanimelist", name: "MAL", score: 89, display: "8.9" },
     { source: "mdblist", name: "MDBList", score: 86.6, display: "87" },
+    { source: "anilist", name: "AniList", score: 87.3, display: "87%" },
   ]);
 
   assert.equal(
@@ -643,6 +649,7 @@ test("expands >3 ratings in capability order with exact Silo formatting and tags
     rogerebert: ["rogerebert", "md", null],
     myanimelist: ["myanimelist", "md", null],
     mdblist: ["mdblist", "md", null],
+    anilist: ["anilist", "md", null],
   };
 
   for (const { rating, wrapper } of rendered) {
@@ -676,6 +683,22 @@ test("formats scale 5/4/10/100/percent scores, drops invalid/out-of-range scores
           { source: "metacritic_user", name: "MC Users" },
           { source: "rt_audience", name: "RT Audience" },
           { source: "mdblist", name: "MDBList" },
+          { source: "anilist", name: "AniList" },
+        ],
+      });
+    }
+    if (url.endsWith("/api/v2/catalog/items/flat-cols-1")) {
+      return jsonResponse({
+        id: "flat-cols-1",
+        // IMDb and TMDB came from flat columns, so rating_sources has <= ratings.length rows.
+        ratings: [
+          { source: "imdb", name: "IMDb", score: 84, display: "8.4" },
+          { source: "tmdb", name: "TMDB", score: 82, display: "8.2" },
+          { source: "myanimelist", name: "MAL", score: 88, display: "8.8" },
+        ],
+        rating_sources: [
+          { source: "myanimelist", score: 88 },
+          { source: "anilist", score: 87.5 },
         ],
       });
     }
@@ -698,6 +721,7 @@ test("formats scale 5/4/10/100/percent scores, drops invalid/out-of-range scores
         { source: "metacritic_user", score: null }, // non-number -> drop
         { source: "rt_audience", score: "88" }, // string -> drop
         { source: "mdblist", score: 0 }, // 0 is in [0, 100] -> "0"
+        { source: "anilist", score: 87.5 }, // 87.5% -> "88%"
       ],
     });
   };
@@ -716,6 +740,16 @@ test("formats scale 5/4/10/100/percent scores, drops invalid/out-of-range scores
     { source: "letterboxd", name: "Letterboxd", score: 83, display: "4.2" },
     { source: "rogerebert", name: "Roger Ebert", score: 100, display: "4.0" },
     { source: "mdblist", name: "MDBList", score: 0, display: "0" },
+    { source: "anilist", name: "AniList", score: 87.5, display: "88%" },
+  ]);
+
+  // Also expand when rating_sources has <= ratings.length rows (flat-column IMDb/TMDB).
+  const flatRes = await window.fetch("/api/v2/catalog/items/flat-cols-1");
+  assert.deepEqual((await flatRes.json()).ratings, [
+    { source: "imdb", name: "IMDb", score: 84, display: "8.4" },
+    { source: "tmdb", name: "TMDB", score: 82, display: "8.2" },
+    { source: "myanimelist", name: "MAL", score: 88, display: "8.8" },
+    { source: "anilist", name: "AniList", score: 87.5, display: "88%" },
   ]);
 
   // Also verify runtime-level NaN and Infinity scores are dropped if produced by response.json().

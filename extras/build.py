@@ -16,7 +16,9 @@ with embedded SVG data URIs and CSS rules:
 
 Display names, scales, and percent flags for declared Rating Sources come
 directly from manifest.json so renaming, rescaling, adding, or removing a
-source fails fast rather than silently drifting.
+source fails fast rather than silently drifting. Companion Rating Sources
+declared by other Silo plugins (such as AniList) live alongside Silo's built-in
+sources without touching manifest.json.
 
 Uses only the Python standard library.
 Run from anywhere: python3 extras/build.py [--check]
@@ -40,7 +42,7 @@ DEFAULT_MANIFEST = REPO_ROOT / "manifest.json"
 DEFAULT_LOGOS_DIR = EXTRAS / "logos"
 DEFAULT_RUNTIME_TEMPLATE = EXTRAS / "runtime.js"
 DEFAULT_OUTPUT_JS = EXTRAS / "silo-rating-logos.js"
-SCRIPT_VERSION = "2.1.0"
+SCRIPT_VERSION = "2.2.0"
 
 SVG_NS = "http://www.w3.org/2000/svg"
 XLINK_NS = "http://www.w3.org/1999/xlink"
@@ -68,7 +70,7 @@ class Tier(Enum):
 
 
 @dataclass(frozen=True)
-class _ManifestSource:
+class _SourceDef:
     id: str
     name: str
     scale: float
@@ -232,6 +234,7 @@ LOGO_ASSETS: dict[str, LogoAsset] = {
     "rogerebert": LogoAsset("rogerebert-logo.svg", (0.0, 0.0, 528.68, 484.67), _transform_rogerebert),
     "myanimelist": LogoAsset("myanimelist-favicon.svg", (0.0, 0.0, 192.0, 192.0)),
     "mdblist": LogoAsset("mdblist-safari-pinned-tab.svg", (0.0, 0.0, 512.0, 512.0), _transform_mdblist),
+    "anilist": LogoAsset("anilist-icon.svg", (18.331, 34.792, 135.955, 102.559)),
 }
 
 # Single source-of-truth table wiring each handled Rating Source ID to its SVG,
@@ -261,14 +264,21 @@ SOURCE_SPECS: dict[str, SourceSpec] = {
     "rogerebert": SourceSpec(logo="rogerebert"),
     "myanimelist": SourceSpec(logo="myanimelist"),
     "mdblist": SourceSpec(logo="mdblist"),
+    "anilist": SourceSpec(logo="anilist"),
 }
 
 # Built-in Rating Sources Silo provides without a manifest declaration.
 # Both treat a 0 score as unrated in Silo's ratingsources.Build.
 # TMDB renders its own <img> logo in Silo, so only IMDb appears in SOURCE_SPECS.
-_BUILTIN_SOURCES: tuple[_ManifestSource, ...] = (
-    _ManifestSource(id="imdb", name="IMDb", scale=10.0, percent=False, zero_is_unrated=True),
-    _ManifestSource(id="tmdb", name="TMDB", scale=10.0, percent=False, zero_is_unrated=True),
+_BUILTIN_SOURCES: tuple[_SourceDef, ...] = (
+    _SourceDef(id="imdb", name="IMDb", scale=10.0, percent=False, zero_is_unrated=True),
+    _SourceDef(id="tmdb", name="TMDB", scale=10.0, percent=False, zero_is_unrated=True),
+)
+
+# Rating Sources declared by companion Silo plugins rather than this plugin's
+# manifest.json (Silo caps each capability at eight declared rating_sources).
+_COMPANION_SOURCES: tuple[_SourceDef, ...] = (
+    _SourceDef(id="anilist", name="AniList", scale=100.0, percent=True),
 )
 
 MC_TIER_COLORS: tuple[tuple[Tier, str], ...] = (
@@ -280,8 +290,8 @@ MC_TIER_COLORS: tuple[tuple[Tier, str], ...] = (
 _SVG_SAFE_CHARS = " !'()*+,-./:;=?@[]^_`~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 
-def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, _ManifestSource]:
-    """Read declared rating_sources {id: _ManifestSource} from manifest.json."""
+def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, _SourceDef]:
+    """Read declared rating_sources {id: _SourceDef} from manifest.json."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     for capability in manifest.get("capabilities", []):
         if capability.get("type") != "metadata_provider.v1":
@@ -289,7 +299,7 @@ def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, _ManifestSou
         raw_sources = capability.get("metadata", {}).get("rating_sources")
         if not isinstance(raw_sources, list) or not raw_sources:
             raise ValueError(f"{manifest_path}: capability has no rating_sources")
-        declared: dict[str, _ManifestSource] = {}
+        declared: dict[str, _SourceDef] = {}
         for entry in raw_sources:
             source_id = entry.get("id")
             name = entry.get("name")
@@ -301,7 +311,7 @@ def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, _ManifestSou
                 raise ValueError(f"{manifest_path}: rating_sources[{source_id!r}] has invalid scale {scale!r}")
             if source_id in declared:
                 raise ValueError(f"{manifest_path}: duplicate rating_sources id {source_id!r}")
-            declared[source_id] = _ManifestSource(
+            declared[source_id] = _SourceDef(
                 id=source_id,
                 name=name,
                 scale=float(scale),
@@ -311,7 +321,7 @@ def _load_manifest_rating_sources(manifest_path: Path) -> dict[str, _ManifestSou
     raise ValueError(f"{manifest_path}: no metadata_provider.v1 capability found")
 
 
-def _build_tiers(manifest_path: Path, src: _ManifestSource, scheme: TierScheme) -> tuple[tuple[int | float, Tier], ...]:
+def _build_tiers(manifest_path: Path, src: _SourceDef, scheme: TierScheme) -> tuple[tuple[int | float, Tier], ...]:
     if scheme is TierScheme.RT:
         if not src.percent or src.scale != 100:
             raise ValueError(
@@ -332,23 +342,41 @@ def _build_tiers(manifest_path: Path, src: _ManifestSource, scheme: TierScheme) 
 
 
 def _resolve_sources(manifest_path: Path) -> list[_ResolvedSource]:
-    """Read manifest.json once and return the validated built-in + declared catalog.
+    """Read manifest.json once and return the validated built-in + declared + companion catalog.
 
-    Enforces that no built-in ID is redeclared, every declared Rating Source has
-    a matching SOURCE_SPECS entry (and vice versa), no display names collide
-    across built-in or declared sources, labelled sources keep their brand
-    prefix, and tiered sources declare valid scales and percent flags.
+    Enforces that no built-in or companion ID is redeclared, every declared
+    Rating Source has a matching SOURCE_SPECS entry (and vice versa), every
+    companion source maps to a SOURCE_SPECS entry, no display names collide
+    across built-in, declared, or companion sources, labelled sources keep
+    their brand prefix, and tiered sources declare valid scales and percent
+    flags.
     """
     declared = _load_manifest_rating_sources(manifest_path)
 
     builtin_ids = {src.id for src in _BUILTIN_SOURCES}
-    redeclared = sorted(set(declared) & builtin_ids)
-    if redeclared:
+    companion_ids = {src.id for src in _COMPANION_SOURCES}
+    if builtin_ids & companion_ids:
         raise ValueError(
-            f"{manifest_path}: rating_sources redeclares built-in id(s) {redeclared}"
+            f"build.py companion sources overlap built-in id(s) {sorted(builtin_ids & companion_ids)}"
+        )
+    unmapped_companion = sorted(companion_ids - set(SOURCE_SPECS))
+    if unmapped_companion:
+        raise ValueError(
+            f"build.py companion sources missing SOURCE_SPECS entries: {unmapped_companion}"
         )
 
-    expected_declared = set(SOURCE_SPECS) - builtin_ids
+    redeclared_builtin = sorted(set(declared) & builtin_ids)
+    if redeclared_builtin:
+        raise ValueError(
+            f"{manifest_path}: rating_sources redeclares built-in id(s) {redeclared_builtin}"
+        )
+    redeclared_companion = sorted(set(declared) & companion_ids)
+    if redeclared_companion:
+        raise ValueError(
+            f"{manifest_path}: rating_sources redeclares companion id(s) {redeclared_companion}"
+        )
+
+    expected_declared = set(SOURCE_SPECS) - builtin_ids - companion_ids
     unknown = sorted(set(declared) - expected_declared)
     if unknown:
         raise ValueError(
@@ -364,7 +392,7 @@ def _resolve_sources(manifest_path: Path) -> list[_ResolvedSource]:
     resolved: list[_ResolvedSource] = []
     seen_names: dict[str, str] = {}
 
-    for src in (*_BUILTIN_SOURCES, *declared.values()):
+    for src in (*_BUILTIN_SOURCES, *declared.values(), *_COMPANION_SOURCES):
         if src.name in seen_names:
             raise ValueError(
                 f"{manifest_path}: duplicate display name {src.name!r} "
@@ -598,7 +626,7 @@ def build_js(
  * Rating logos and full enabled ratings for the Silo web app: IMDb, Letterboxd,
  * Rotten Tomatoes (Tomatometer fresh/rotten and Popcornmeter upright/spilled),
  * Metacritic (square critic icon, circular user icon, and official score
- * colors), Roger Ebert, MyAnimeList, and MDBList.
+ * colors), Roger Ebert, MyAnimeList, MDBList, and AniList.
  * Generated by extras/build.py from extras/runtime.js; edit those files, not this one.
  *
  * Self-contained with zero external egress: embeds every SVG as a

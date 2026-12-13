@@ -68,6 +68,12 @@
       return String(Math.round(value));
     }
 
+    function entrySourceId(entry) {
+      return entry && typeof entry === "object" && typeof entry.source === "string"
+        ? entry.source
+        : "";
+    }
+
     function parseCapabilitiesPayload(data) {
       if (
         !data ||
@@ -80,54 +86,64 @@
       const sources = [];
       for (let i = 0; i < data.sources.length; i++) {
         const entry = data.sources[i];
-        if (!entry || typeof entry !== "object") continue;
-        if (typeof entry.source !== "string" || !entry.source) continue;
+        const sourceId = entrySourceId(entry);
+        if (!sourceId) continue;
         sources.push({
-          source: entry.source,
+          source: sourceId,
           name: typeof entry.name === "string" ? entry.name : "",
         });
       }
       return sources;
     }
 
+    function collectExistingSources(ratings) {
+      const existing = Object.create(null);
+      for (let i = 0; i < ratings.length; i++) {
+        const sourceId = entrySourceId(ratings[i]);
+        if (sourceId) {
+          existing[sourceId] = true;
+        }
+      }
+      return existing;
+    }
+
     function canExpandItem(item) {
-      return Boolean(
-        item &&
-          typeof item === "object" &&
-          Array.isArray(item.ratings) &&
-          Array.isArray(item.rating_sources) &&
-          item.rating_sources.length > item.ratings.length
-      );
+      if (
+        !item ||
+        typeof item !== "object" ||
+        !Array.isArray(item.ratings) ||
+        !Array.isArray(item.rating_sources) ||
+        item.rating_sources.length === 0
+      ) {
+        return false;
+      }
+      const existing = collectExistingSources(item.ratings);
+      for (let i = 0; i < item.rating_sources.length; i++) {
+        const sourceId = entrySourceId(item.rating_sources[i]);
+        if (sourceId && !existing[sourceId] && catalog[sourceId]) {
+          return true;
+        }
+      }
+      return false;
     }
 
     function buildExpandedRatings(item, enabledSources) {
       if (!Array.isArray(enabledSources) || enabledSources.length === 0) {
         return null;
       }
-      const existing = Object.create(null);
-      for (let i = 0; i < item.ratings.length; i++) {
-        const entry = item.ratings[i];
-        if (entry && typeof entry === "object" && typeof entry.source === "string" && entry.source) {
-          existing[entry.source] = true;
-        }
-      }
+      const existing = collectExistingSources(item.ratings);
       const bySource = Object.create(null);
       for (let i = 0; i < item.rating_sources.length; i++) {
         const entry = item.rating_sources[i];
-        if (
-          entry &&
-          typeof entry === "object" &&
-          typeof entry.source === "string" &&
-          entry.source &&
-          !bySource[entry.source]
-        ) {
-          bySource[entry.source] = entry;
+        const sourceId = entrySourceId(entry);
+        if (sourceId && !bySource[sourceId]) {
+          bySource[sourceId] = entry;
         }
       }
       const additions = [];
       for (let i = 0; i < enabledSources.length; i++) {
         const cap = enabledSources[i];
-        const sourceId = cap && typeof cap.source === "string" ? cap.source : "";
+        const sourceId = entrySourceId(cap);
         if (!sourceId || existing[sourceId]) continue;
         const raw = bySource[sourceId];
         if (!raw) continue;

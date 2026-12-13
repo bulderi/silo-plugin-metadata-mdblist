@@ -58,6 +58,14 @@ class RatingLogoBuilderTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "redeclares built-in id"):
                     build.build_js(manifest_path=_write_manifest(tmp, redeclared))
 
+            # Redeclaring companion plugin Rating Source IDs fails loudly through build_js.
+            redeclared_companion = copy.deepcopy(base)
+            redeclared_companion["capabilities"][0]["metadata"]["rating_sources"].append(
+                {"id": "anilist", "name": "AniList", "label": "AniList", "scale": 100, "percent": True}
+            )
+            with self.assertRaisesRegex(ValueError, "redeclares companion id"):
+                build.build_js(manifest_path=_write_manifest(tmp, redeclared_companion))
+
             # Adding an unmapped Rating Source fails loudly.
             added = copy.deepcopy(base)
             added["capabilities"][0]["metadata"]["rating_sources"].append(
@@ -93,8 +101,8 @@ class RatingLogoBuilderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "absent from manifest"):
                 build.build_js(manifest_path=_write_manifest(tmp, removed))
 
-            # Duplicate display names colliding with built-ins (IMDb or TMDB) or another source fail.
-            for colliding_name in ("IMDb", "TMDB", "Letterboxd"):
+            # Duplicate display names colliding with built-ins, companion sources, or another source fail.
+            for colliding_name in ("IMDb", "TMDB", "AniList", "Letterboxd"):
                 dup_name = _mutate_source(base, "rogerebert", name=colliding_name)
                 with self.assertRaisesRegex(ValueError, "duplicate display name"):
                     build.build_js(manifest_path=_write_manifest(tmp, dup_name))
@@ -165,9 +173,9 @@ class RatingLogoBuilderTest(unittest.TestCase):
         js_text = build.build_js()
         css = _extract_css(js_text)
         uris = re.findall(r'url\("data:image/svg\+xml,([^"]+)"\)', css)
-        # 8 base logos (RT critic & audience share rt_brand) + 4 RT tier logos = 12 distinct SVGs.
-        self.assertEqual(len(uris), 12)
-        self.assertEqual(len(set(uris)), 12)
+        # 9 base logos (RT critic & audience share rt_brand) + 4 RT tier logos = 13 distinct SVGs.
+        self.assertEqual(len(uris), 13)
+        self.assertEqual(len(set(uris)), 13)
         for raw_uri in uris:
             svg_xml = urllib.parse.unquote(raw_uri)
             root = ET.fromstring(svg_xml)
@@ -190,6 +198,16 @@ class RatingLogoBuilderTest(unittest.TestCase):
         self.assertIn("#b99b68", re_svg)
         self.assertIn("#f8f6f1", re_svg)
         self.assertNotIn("#000", re_svg)
+
+        # AniList embeds its tight-cropped two-tone AL mark and registers 0-100% formatting.
+        al_match = re.search(r'\[data-srl-source="anilist"\][^\{]*\{[^\}]*url\("data:image/svg\+xml,([^"]+)"\)', css)
+        self.assertIsNotNone(al_match)
+        al_svg = urllib.parse.unquote(al_match.group(1))
+        self.assertIn("#02a9ff", al_svg)
+        self.assertIn("#fefefe", al_svg)
+        self.assertIn("viewBox='18.331 34.792 135.955 102.559'", al_svg)
+        self.assertIn('"anilist": {', js_text)
+        self.assertIn('"name": "AniList"', js_text)
 
         # Embedded SVG data lives below runtime logic so the generated JS stays readable at the top.
         first_svg_offset = js_text.index("data:image/svg+xml,")

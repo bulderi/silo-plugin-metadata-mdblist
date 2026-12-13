@@ -46,8 +46,8 @@ Checked against the official 0.5.2.
   Letterboxd first. The official plugin declares three: the two Rotten Tomatoes
   scores and MDBList's.
 - **Rating logos and all enabled ratings in the web app.**
-  `extras/silo-rating-logos.js` shows the logos of IMDb and of the rating
-  sources this build declares in the web app, and lifts Silo's three-rating cap
+  `extras/silo-rating-logos.js` shows logos for IMDb, the rating sources this
+  build declares, and AniList in the web app, and lifts Silo's three-rating cap
   on web title pages so every enabled source appears (see
   [Rating logos](#rating-logos)).
 - **TVDB lookup fallback for series.** When a series lacks both TMDB and IMDb
@@ -152,6 +152,7 @@ with Silo's text-size settings.
 | Roger Ebert | Roger Ebert's RE thumbs-up mark |
 | MAL | MyAnimeList's icon |
 | MDBList | MDBList's icon |
+| AniList | AniList's AL icon (when declared by a companion plugin such as `bulderi.anime-metadata`) |
 
 `extras/silo-rating-logos.js` embeds every SVG inside the file and makes zero
 external network requests. On web title pages, it wraps same-origin `fetch`
@@ -377,16 +378,16 @@ to run before a pull request.
 
 `make logos` rebuilds `extras/silo-rating-logos.js` with `extras/build.py`
 using only the Python 3 standard library. It reads declared rating source names,
-scales, and percent flags from `manifest.json`, prepares the source SVGs in
-`extras/logos` as `data:image/svg+xml` URIs, and bundles them with
-`extras/runtime.js` (a `MutationObserver` that stamps `data-srl-*` attributes
-without deleting, replacing, or reparenting React's DOM nodes, a `<style>`
-block drawing logos on `::before`, and a fail-open same-origin `fetch` wrapper
-that appends enabled `rating_sources` beyond Silo's three-rating cap on title
-pages). `make logos-check` verifies that the committed script matches
-`manifest.json`, `extras/runtime.js`, and `extras/logos`, runs
-`extras/test_build.py`, and runs the runtime tests in `extras/test_runtime.mjs`
-with Node.js.
+scales, and percent flags from `manifest.json` alongside built-in and companion
+plugin sources in `extras/build.py`, prepares the source SVGs in `extras/logos`
+as `data:image/svg+xml` URIs, and bundles them with `extras/runtime.js` (a
+`MutationObserver` that stamps `data-srl-*` attributes without deleting,
+replacing, or reparenting React's DOM nodes, a `<style>` block drawing logos on
+`::before`, and a fail-open same-origin `fetch` wrapper that appends enabled
+`rating_sources` beyond Silo's three-rating cap on title pages).
+`make logos-check` verifies that the committed script matches `manifest.json`,
+`extras/runtime.js`, and `extras/logos`, runs `extras/test_build.py`, and runs
+the runtime tests in `extras/test_runtime.mjs` with Node.js.
 
 ### Release
 
