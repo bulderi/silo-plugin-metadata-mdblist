@@ -8,6 +8,7 @@ VERSION ?= $(shell jq -r '.version' manifest.json)
 LDFLAGS=-s -w -X main.version=$(VERSION)
 
 build:
+	@test -n "$(VERSION)" || { echo "VERSION is empty (is jq installed?)" >&2; exit 1; }
 	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) .
 
 test:
@@ -30,6 +31,7 @@ logos-check:
 	node --test extras/test_runtime.mjs
 
 build-all:
+	@test -n "$(VERSION)" || { echo "VERSION is empty (is jq installed?)" >&2; exit 1; }
 	@test -n "$(PLATFORMS)" || { echo "PLATFORMS is empty (is jq installed?)" >&2; exit 1; }
 	@mkdir -p dist
 	@set -e; for platform in $(PLATFORMS); do \
