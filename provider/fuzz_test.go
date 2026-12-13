@@ -1,0 +1,329 @@
+package provider
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func silenceLogsForFuzz(f *testing.F) {
+	f.Helper()
+	orig := log.Writer()
+	log.SetOutput(io.Discard)
+	f.Cleanup(func() {
+		log.SetOutput(orig)
+	})
+}
+
+func assertValidResult(t *testing.T, result *Result, mediaType string, knownKeys []string) {
+	t.Helper()
+	if result == nil {
+		return
+	}
+	if result.Year < 0 {
+		t.Fatalf("negative Year: %d", result.Year)
+	}
+	if result.Runtime < 0 {
+		t.Fatalf("negative Runtime: %d", result.Runtime)
+	}
+	if result.AdvisoryAge < 0 {
+		t.Fatalf("negative AdvisoryAge: %d", result.AdvisoryAge)
+	}
+	if result.AdvisoryAge == 0 && result.AdvisorySource != "" {
+		t.Fatalf("AdvisorySource = %q with AdvisoryAge 0", result.AdvisorySource)
+	}
+	if result.AdvisoryAge > 0 && result.AdvisorySource != AdvisorySourceCommonSense && result.AdvisorySource != AdvisorySourceMDBList {
+		t.Fatalf("unexpected AdvisorySource = %q", result.AdvisorySource)
+	}
+	if mediaType == "movie" && (result.FirstAirDate != "" || result.ShowStatus != "") {
+		t.Fatalf("movie result leaked show fields: FirstAirDate=%q ShowStatus=%q", result.FirstAirDate, result.ShowStatus)
+	}
+	if mediaType == "show" && (result.ReleaseDate != "" || result.Runtime != 0) {
+		t.Fatalf("show result leaked movie fields: ReleaseDate=%q Runtime=%d", result.ReleaseDate, result.Runtime)
+	}
+	for name, bound := range map[string]struct {
+		got float64
+		max float64
+	}{
+		"IMDB":       {result.Ratings.IMDB, 10},
+		"TMDB":       {result.Ratings.TMDB, 10},
+		"RTCritic":   {result.Ratings.RTCritic, 100},
+		"RTAudience": {result.Ratings.RTAudience, 100},
+	} {
+		if math.IsNaN(bound.got) || math.IsInf(bound.got, 0) || bound.got < 0 || bound.got > bound.max {
+			t.Fatalf("Ratings.%s = %v out of [0, %v]", name, bound.got, bound.max)
+		}
+	}
+	for key, source := range result.RatingSources {
+		if !slices.Contains(knownKeys, key) {
+			t.Fatalf("unexpected RatingSources key %q", key)
+		}
+		if math.IsNaN(source.Score) || math.IsInf(source.Score, 0) || source.Score < 0 || source.Score > 100 {
+			t.Fatalf("RatingSources[%q].Score = %v out of [0, 100]", key, source.Score)
+		}
+		if source.Votes < 0 {
+			t.Fatalf("RatingSources[%q].Votes = %d is negative", key, source.Votes)
+		}
+	}
+}
+
+func FuzzFlexibleIDUnmarshal(f *testing.F) {
+	seeds := [][]byte{
+		[]byte(`null`),
+		[]byte(`""`),
+		[]byte(`"578"`),
+		[]byte(`" 00578 "`),
+		[]byte(`578`),
+		[]byte(`0`),
+		[]byte(`-1`),
+		[]byte(`18446744073709551615`),
+		[]byte(`18446744073709551616`),
+		[]byte(`1e10`),
+		[]byte(`578.5`),
+		[]byte(`true`),
+		[]byte(`{}`),
+		[]byte(`[]`),
+		[]byte(`"not-a-number"`),
+		[]byte(`"\u0000"`),
+		[]byte(`{invalid`),
+	}
+	for _, seed := range seeds {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		id := flexibleID("stale")
+		if err := id.UnmarshalJSON(data); err != nil {
+			t.Fatalf("flexibleID.UnmarshalJSON(%q) returned error %v, want nil", data, err)
+		}
+		if id != "" && normalizeNumericID(string(id)) != string(id) {
+			t.Fatalf("flexibleID(%q) is not canonical", string(id))
+		}
+	})
+}
+
+func FuzzLabelListUnmarshal(f *testing.F) {
+	seeds := [][]byte{
+		[]byte(`null`),
+		[]byte(`[]`),
+		[]byte(`["Action","Drama","action"," "]`),
+		[]byte(`[{"id":1,"title":"Thriller"},{"id":2,"name":"Horror"},{"title":"","name":"Sci-Fi"}]`),
+		[]byte(`[123,true,null,{},[],{"title":123}]`),
+		[]byte(`{"1":"Thriller"}`),
+		[]byte(`"Action"`),
+		[]byte(`123`),
+		[]byte(`{invalid`),
+	}
+	for _, seed := range seeds {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		labels := labelList{"stale"}
+		if err := labels.UnmarshalJSON(data); err != nil {
+			t.Fatalf("labelList.UnmarshalJSON(%q) returned error %v, want nil", data, err)
+		}
+		cleaned := cleanLabels(labels)
+		seen := make(map[string]struct{}, len(cleaned))
+		for _, label := range cleaned {
+			if label == "" || strings.TrimSpace(label) != label {
+				t.Fatalf("cleanLabels emitted uncleaned label %q", label)
+			}
+			key := strings.ToLower(label)
+			if _, dup := seen[key]; dup {
+				t.Fatalf("cleanLabels emitted case-insensitive duplicate %q", label)
+			}
+			seen[key] = struct{}{}
+		}
+	})
+}
+
+func FuzzDecodeMediaAndRatings(f *testing.F) {
+	silenceLogsForFuzz(f)
+
+	if fixture, err := os.ReadFile("testdata/movie_jaws.json"); err == nil {
+		f.Add(fixture, uint8(0))
+		f.Add(fixture, uint8(1))
+	}
+	seeds := []string{
+		`{}`,
+		`null`,
+		`[]`,
+		`{"type":"movie","certification":"PG","score":86,"age_rating":13,"commonsense":true,"year":1975,"released":"1975-06-20","runtime":124,"language":"EN","genres":[{"id":1,"title":"Thriller"}]}`,
+		`{"type":"show","status":"Ended","released":"2008-01-20","ratings":[{"source":"imdb","value":9.5,"score":95,"votes":1e30},{"source":"popcorn","score":97,"votes":-5}]}`,
+		`{"type":"movie","year":"1975","ratings":[{"source":"imdb","value":8.1},{"source":"rogerebert","value":4},{"source":"trakt","score":78},{"source":"mal","score":105}]}`,
+		`{"error":"API request limit reached","response":false}`,
+		`{"type":123,"ratings":[{"source":"imdb","value":8.1}]}`,
+		`{"ratings":[{"source":"imdb","value":1e308,"score":null,"votes":1e308}]}`,
+		`{"ratings":"bad"}`,
+		`<html><body>error</body></html>`,
+	}
+	for _, seed := range seeds {
+		f.Add([]byte(seed), uint8(0))
+		f.Add([]byte(seed), uint8(1))
+	}
+
+	knownKeys := RatingSourceKeys()
+	f.Fuzz(func(t *testing.T, data []byte, kind uint8) {
+		mediaType := "movie"
+		if kind%2 == 1 {
+			mediaType = "show"
+		}
+		decoded, err := decodeMedia(data, "fuzz")
+		if err != nil {
+			return
+		}
+		if decoded == nil {
+			t.Fatal("decodeMedia returned (nil, nil)")
+		}
+		result := resultFromResponse(decoded, mediaType)
+		assertValidResult(t, result, mediaType, knownKeys)
+	})
+}
+
+func FuzzBatchPayloadDecode(f *testing.F) {
+	silenceLogsForFuzz(f)
+
+	seeds := []string{
+		`[]`,
+		`[null]`,
+		`[{"type":"movie","ids":{"imdb":"tt0073195","tmdb":578},"ratings":[{"source":"imdb","value":8.1,"votes":673852}]}]`,
+		`[{"type":"show","ids":{"imdb":"tt0903747","tmdb":"01396","tvdb":"081189"},"ratings":[{"source":"popcorn","score":97}]}]`,
+		`[{"ids":{"imdb":"tt0000001"},"error":"title error"},{"ids":{"tmdb":true},"response":false},123,null]`,
+		`{"error":"Daily API limit exceeded!"}`,
+		`{"year":"1975","error":"Daily API limit exceeded!"}`,
+		`<html><body>upstream error</body></html>`,
+	}
+	for _, seed := range seeds {
+		f.Add([]byte(seed), uint8(0))
+		f.Add([]byte(seed), uint8(1))
+		f.Add([]byte(seed), uint8(2))
+	}
+
+	routes := []route{
+		{idProvider: "imdb", mediaType: "movie"},
+		{idProvider: "tmdb", mediaType: "movie"},
+		{idProvider: "tvdb", mediaType: "show"},
+	}
+	knownKeys := RatingSourceKeys()
+
+	f.Fuzz(func(t *testing.T, data []byte, routeIdx uint8) {
+		r := routes[int(routeIdx)%len(routes)]
+
+		var elements []json.RawMessage
+		if err := json.Unmarshal(data, &elements); err != nil {
+			_, _ = decodeControl(data)
+			return
+		}
+		for _, element := range elements {
+			if bytes.Equal(bytes.TrimSpace(element), []byte("null")) {
+				continue
+			}
+			decoded, err := decodeMedia(element, "fuzz-batch")
+			if err != nil {
+				continue
+			}
+			id := answeredID(r, decoded)
+			if id != "" {
+				switch r.idProvider {
+				case "imdb":
+					if normalizeIMDbID(id) != id {
+						t.Fatalf("answeredID(%s) = %q is not canonical IMDb ID", r.idProvider, id)
+					}
+				case "tmdb", "tvdb":
+					if normalizeNumericID(id) != id {
+						t.Fatalf("answeredID(%s) = %q is not canonical numeric ID", r.idProvider, id)
+					}
+				}
+			}
+			if decoded.Error != "" || (decoded.Response != nil && !*decoded.Response) {
+				continue
+			}
+			result := resultFromResponse(decoded, r.mediaType)
+			assertValidResult(t, result, r.mediaType, knownKeys)
+		}
+	})
+}
+
+func FuzzRedact(f *testing.F) {
+	f.Add(`Get "https://api.mdblist.com/imdb/movie/tt0073195?apikey=super-secret-key": timeout`, "super-secret-key")
+	f.Add(`redirect to 'https://evil.example/?APIKEY=secret1&foo=bar'`, "secret1")
+	f.Add(`next=https%3A%2F%2Fapi.mdblist.com%2F%3Fapikey%3Dsecret2%26x%3D1`, "secret2")
+	f.Add(`İAPIKEY=unicode-prefix-secret`, "unicode-prefix-secret")
+	f.Add(`apikey=a&apikey=b&apikey%3dc`, "abc&def=1")
+	f.Add(`no key present`, "")
+
+	f.Fuzz(func(t *testing.T, raw, secret string) {
+		once := redact(raw)
+		if twice := redact(once); twice != once {
+			t.Fatalf("redact is not idempotent: once=%q twice=%q", once, twice)
+		}
+
+		if secret == "" {
+			return
+		}
+		escaped := url.QueryEscape(secret)
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{
+				in:   `Get "https://api.mdblist.com/imdb/movie/tt0073195?apikey=` + escaped + `": EOF`,
+				want: `Get "https://api.mdblist.com/imdb/movie/tt0073195?apikey=REDACTED": EOF`,
+			},
+			{
+				in:   `Get "https://evil.example/steal?APIKEY=` + escaped + `&foo=bar": refused`,
+				want: `Get "https://evil.example/steal?apikey=REDACTED&foo=bar": refused`,
+			},
+			{
+				in:   `Get "https://evil.example/login?next=https%3A%2F%2Fapi.mdblist.com%2F%3Fapikey%3D` + escaped + `": refused`,
+				want: `Get "https://evil.example/login?next=https%3A%2F%2Fapi.mdblist.com%2F%3Fapikey=REDACTED": refused`,
+			},
+		}
+		for _, tc := range cases {
+			if got := redact(tc.in); got != tc.want {
+				t.Fatalf("redact(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+}
+
+func FuzzRetryAfter(f *testing.F) {
+	seeds := []string{
+		"",
+		"0",
+		"-5",
+		"60",
+		"90000",
+		"99999999",
+		"9223372037",
+		"9223372036854775807",
+		"18446744073709551615",
+		"Wed, 21 Oct 2026 07:28:00 GMT",
+		"not-a-date",
+	}
+	for _, seed := range seeds {
+		f.Add(seed)
+	}
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	f.Fuzz(func(t *testing.T, value string) {
+		header := http.Header{"Retry-After": []string{value}}
+		when, ok := retryAfter(header, now)
+		if !ok {
+			return
+		}
+		if !when.After(now) {
+			t.Fatalf("retryAfter(%q) returned non-future time %v (now=%v)", value, when, now)
+		}
+	})
+}

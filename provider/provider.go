@@ -393,7 +393,7 @@ func extractRatings(response *mediaResponse) (Ratings, map[string]RatingSource) 
 		}
 
 		var votes int64
-		if count, ok := positive(entry.Votes); ok {
+		if count, ok := positive(entry.Votes); ok && count < math.Exp2(63) {
 			votes = int64(count)
 		}
 		sources[spec.key] = RatingSource{Score: math.Round(score*10) / 10, Votes: votes}
@@ -420,7 +420,7 @@ func extractRatings(response *mediaResponse) (Ratings, map[string]RatingSource) 
 // the value is above zero, so emitting a bare 0 would be discarded anyway.
 // Distinguishing the two needs nullable rating fields host side.
 func positive(value *float64) (float64, bool) {
-	if value == nil || *value <= 0 {
+	if value == nil || math.IsNaN(*value) || math.IsInf(*value, 0) || *value <= 0 {
 		return 0, false
 	}
 	return *value, true

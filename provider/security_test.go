@@ -1,0 +1,409 @@
+package provider_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+// countingPadReader streams prefix followed by repeating padByte up to total
+// bytes while tracking how many bytes the caller actually read.
+type countingPadReader struct {
+	prefix  []byte
+	padByte byte
+	total   int64
+	read    atomic.Int64
+}
+
+func (r *countingPadReader) Read(p []byte) (int, error) {
+	pos := r.read.Load()
+	if pos >= r.total {
+		return 0, io.EOF
+	}
+	remaining := r.total - pos
+	n := len(p)
+	if int64(n) > remaining {
+		n = int(remaining)
+	}
+	written := 0
+	if pos < int64(len(r.prefix)) {
+		avail := int64(len(r.prefix)) - pos
+		copyLen := n
+		if int64(copyLen) > avail {
+			copyLen = int(avail)
+		}
+		copy(p[:copyLen], r.prefix[pos:pos+int64(copyLen)])
+		written += copyLen
+	}
+	for i := written; i < n; i++ {
+		p[i] = r.padByte
+	}
+	r.read.Add(int64(n))
+	return n, nil
+}
+
+func TestSecurityRedactionEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mixed-case and percent-encoded apikey parameters are redacted", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			const secret = "top-secret-token"
+			transport := newScriptedTransport(func(recordedRequest) mockResponse {
+				return mockResponse{
+					err: errors.New(`failed calling "https://api.mdblist.com/?APIKEY=` + secret + `&next=https%3A%2F%2Fapi.mdblist.com%2F%3Fapikey%3D` + secret + `"`),
+				}
+			})
+			client := transport.client(secret)
+
+			_, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if !errors.Is(err, provider.ErrUnavailable) {
+				t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+			if got := strings.Count(err.Error(), "apikey=REDACTED"); got < 3 {
+				t.Fatalf("error redacted %d key(s), want at least 3: %v", got, err)
+			}
+		})
+	})
+
+	t.Run("api key containing query delimiters is fully redacted", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			const secret = "abc&def=1 \"quoted\""
+			transport := newScriptedTransport(func(recordedRequest) mockResponse {
+				return mockResponse{err: errors.New("connection reset")}
+			})
+			client := transport.client(secret)
+
+			_, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if !errors.Is(err, provider.ErrUnavailable) {
+				t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
+			}
+			escaped := url.QueryEscape(secret)
+			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), escaped) {
+				t.Fatalf("error leaked special-char API key: %v", err)
+			}
+			if !strings.Contains(err.Error(), "apikey=REDACTED") {
+				t.Fatalf("error = %v, want apikey=REDACTED", err)
+			}
+		})
+	})
+
+	t.Run("in-band single error echoing apikey is redacted", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			const secret = "inband-secret-1"
+			transport := newStaticTransport(http.StatusOK, `{"error":"upstream failed for https://api.mdblist.com/imdb/movie/tt0073195?apikey=`+secret+`"}`)
+			client := transport.client(secret)
+
+			_, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if !errors.Is(err, provider.ErrUnusableAnswer) {
+				t.Fatalf("GetMetadata() error = %v, want ErrUnusableAnswer", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("in-band error leaked secret: %v", err)
+			}
+			if !strings.Contains(err.Error(), "apikey=REDACTED") {
+				t.Fatalf("in-band error = %v, want apikey=REDACTED", err)
+			}
+		})
+	})
+
+	t.Run("in-band batch error echoing apikey is redacted", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			const secret = "inband-secret-2"
+			transport := newStaticTransport(http.StatusOK, `{"error":"bad request https://api.mdblist.com/imdb/movie/?APIKEY=`+secret+`"}`)
+			client := transport.client(secret)
+
+			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
+			for id, err := range errs {
+				if !errors.Is(err, provider.ErrUnavailable) {
+					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("%s batch in-band error leaked secret: %v", id, err)
+				}
+				if !strings.Contains(err.Error(), "apikey=REDACTED") {
+					t.Fatalf("%s batch in-band error = %v, want apikey=REDACTED", id, err)
+				}
+			}
+		})
+	})
+}
+
+func TestSecurityRedirectConfinement(t *testing.T) {
+	t.Parallel()
+
+	refusedTargets := []struct {
+		name     string
+		location string
+	}{
+		{name: "scheme-relative off-host redirect", location: "//evil.example/steal?apikey=redirect-secret"},
+		{name: "non-default port on same host", location: "https://api.mdblist.com:8443/imdb/movie/tt0073195?apikey=redirect-secret"},
+		{name: "lookalike subdomain", location: "https://api.mdblist.com.evil.example/imdb/movie/tt0073195?apikey=redirect-secret"},
+		{name: "userinfo on same host", location: "https://user:pass@api.mdblist.com/imdb/movie/tt0073195?apikey=redirect-secret"},
+		{name: "off-host redirect with uppercase APIKEY query", location: "https://evil.example/steal?APIKEY=redirect-secret"},
+	}
+
+	for _, tt := range refusedTargets {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				transport := newScriptedTransport(func(recordedRequest) mockResponse {
+					return mockResponse{
+						status:  http.StatusFound,
+						headers: http.Header{"Location": []string{tt.location}},
+					}
+				})
+				client := transport.client("redirect-secret")
+
+				result, err := client.GetMetadata(context.Background(), provider.Request{
+					ExternalIDs: map[string]string{"imdb": "tt0073195"},
+					ContentType: "movie",
+				})
+				synctest.Wait()
+				if result != nil || !errors.Is(err, provider.ErrUnavailable) {
+					t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrUnavailable)", result, err)
+				}
+				if strings.Contains(err.Error(), "redirect-secret") {
+					t.Fatalf("redirect error leaked API key: %v", err)
+				}
+				if got := len(transport.seen()); got != 1 {
+					t.Fatalf("made %d requests, want 1 (must refuse %s)", got, tt.location)
+				}
+			})
+		})
+	}
+
+	t.Run("same-host redirect loop stops at 10 redirects without leaking key", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+				return mockResponse{
+					status:  http.StatusFound,
+					headers: http.Header{"Location": []string{"https://api.mdblist.com" + req.path + "?apikey=loop-secret"}},
+				}
+			})
+			client := transport.client("loop-secret")
+
+			result, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if result != nil || !errors.Is(err, provider.ErrUnavailable) {
+				t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrUnavailable)", result, err)
+			}
+			if strings.Contains(err.Error(), "loop-secret") {
+				t.Fatalf("redirect loop error leaked API key: %v", err)
+			}
+			if got := len(transport.seen()); got != 10 {
+				t.Fatalf("made %d requests, want 10 before redirect cap", got)
+			}
+		})
+	})
+
+	t.Run("batch POST off-host redirect is refused without leaking key", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := newScriptedTransport(func(recordedRequest) mockResponse {
+				return mockResponse{
+					status:  http.StatusTemporaryRedirect,
+					headers: http.Header{"Location": []string{"https://evil.example/batch?apikey=batch-secret"}},
+				}
+			})
+			client := transport.client("batch-secret")
+
+			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
+			for id, err := range errs {
+				if !errors.Is(err, provider.ErrUnavailable) {
+					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+				}
+				if strings.Contains(err.Error(), "batch-secret") {
+					t.Fatalf("%s batch redirect error leaked API key: %v", id, err)
+				}
+			}
+			if got := len(transport.seen()); got != 1 {
+				t.Fatalf("made %d requests, want 1 (must not follow off-host POST redirect)", got)
+			}
+		})
+	})
+}
+
+func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
+	t.Parallel()
+
+	const (
+		singleLimit = 1 << 20
+		batchLimit  = 8 << 20
+	)
+
+	t.Run("single response exceeding 1 MiB is rejected without draining stream", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			// Prefix is valid JSON padded with spaces past the 1 MiB limit,
+			// ensuring silent truncation cannot accidentally parse as success.
+			reader := &countingPadReader{
+				prefix:  []byte(`{"type":"movie","certification":"PG"}`),
+				padByte: ' ',
+				total:   singleLimit + 64*1024,
+			}
+			client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(reader),
+					Request:    r,
+				}, nil
+			})))
+			client.SetAPIKey("test-key")
+
+			result, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if result != nil || !errors.Is(err, provider.ErrUnavailable) {
+				t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrUnavailable)", result, err)
+			}
+			if got := reader.read.Load(); got > singleLimit+1 {
+				t.Fatalf("read %d bytes from oversized single body, want at most %d", got, singleLimit+1)
+			}
+		})
+	})
+
+	t.Run("single response at exact 1 MiB limit succeeds", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			reader := &countingPadReader{
+				prefix:  []byte(`{"type":"movie","certification":"PG"}`),
+				padByte: ' ',
+				total:   singleLimit,
+			}
+			client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(reader),
+					Request:    r,
+				}, nil
+			})))
+			client.SetAPIKey("test-key")
+
+			result, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if err != nil || result == nil || result.ContentRating != "PG" {
+				t.Fatalf("GetMetadata() = (%+v, %v), want PG result at exact limit", result, err)
+			}
+		})
+	})
+
+	t.Run("batch response exceeding 8 MiB is rejected without draining stream", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			reader := &countingPadReader{
+				prefix:  []byte("[" + movieBody("tt0000001", 1, 8.1) + "," + movieBody("tt0000002", 2, 8.2) + "]"),
+				padByte: ' ',
+				total:   batchLimit + 64*1024,
+			}
+			client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(reader),
+					Request:    r,
+				}, nil
+			})))
+			client.SetAPIKey("test-key")
+
+			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
+			for id, err := range errs {
+				if !errors.Is(err, provider.ErrUnavailable) {
+					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+				}
+			}
+			if got := reader.read.Load(); got > batchLimit+1 {
+				t.Fatalf("read %d bytes from oversized batch body, want at most %d", got, batchLimit+1)
+			}
+		})
+	})
+}
+
+func TestSecurityRetryAfterOverflowClampsToMaxCooldown(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(recordedRequest) mockResponse {
+			return mockResponse{
+				status:  http.StatusTooManyRequests,
+				headers: http.Header{"Retry-After": []string{strconv.FormatInt(1<<62, 10)}},
+			}
+		})
+		client := transport.client("test-key")
+
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests, want 1", got)
+		}
+
+		// Overflowing Retry-After must clamp to 25h, never wrap negative.
+		time.Sleep(documentedMaxCooldown - time.Minute)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 1 {
+			t.Fatalf("made %d requests before max cooldown elapsed, want 1", got)
+		}
+
+		time.Sleep(2 * time.Minute)
+		lookupOne(t, client)
+		if got := len(transport.seen()); got != 2 {
+			t.Fatalf("made %d requests after max cooldown elapsed, want 2", got)
+		}
+	})
+}
+
+func TestSecurityHugeVoteCountDoesNotOverflowNegative(t *testing.T) {
+	t.Parallel()
+
+	result := lookupBody(t, "movie", ratingsBody(`[{"source":"imdb","value":8.1,"score":81,"votes":1e30}]`))
+	if result == nil {
+		t.Fatal("GetMetadata() = nil, want a result")
+	}
+	got := result.RatingSources[provider.RatingSourceIMDB]
+	if got.Score != 81 || got.Votes != 0 {
+		t.Fatalf("IMDb RatingSource = %+v, want {Score:81 Votes:0}", got)
+	}
+}

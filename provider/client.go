@@ -328,6 +328,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 // exactly as it would for a 429. Any other message wraps other, which the
 // caller picks by what the request covered: one title or a whole batch.
 func (c *Client) noteInBandError(message string, other error) error {
+	message = redact(message)
 	if strings.Contains(strings.ToLower(message), "limit") {
 		c.quota.pauseForLimit(nil, message)
 		return ErrQuotaExhausted
@@ -399,7 +400,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err = io.ReadAll(io.LimitReader(resp.Body, limit))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		log.Printf("mdblist: read %s: %s", label, redact(err.Error()))
 		return 0, nil, fmt.Errorf("%w: %s", ErrUnavailable, redact(err.Error()))
@@ -410,9 +411,15 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 		var envelope struct {
 			Error string `json:"error"`
 		}
-		_ = json.Unmarshal(body, &envelope)
-		c.quota.pauseForLimit(resp.Header, envelope.Error)
+		if int64(len(body)) <= limit {
+			_ = json.Unmarshal(body, &envelope)
+		}
+		c.quota.pauseForLimit(resp.Header, redact(envelope.Error))
 		return resp.StatusCode, nil, ErrQuotaExhausted
+	}
+	if int64(len(body)) > limit {
+		log.Printf("mdblist: read %s: response body exceeded %d bytes", label, limit)
+		return 0, nil, fmt.Errorf("%w: response body exceeded %d bytes", ErrUnavailable, limit)
 	}
 	return resp.StatusCode, body, nil
 }
@@ -426,16 +433,19 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, defaultBaseHost) {
 		return fmt.Errorf("refusing redirect to %s://%s", req.URL.Scheme, req.URL.Host)
 	}
+	if req.URL.User != nil {
+		return errors.New("refusing redirect with userinfo")
+	}
 	return nil
 }
 
-// redact strips every apikey query parameter from a transport error, which
-// embeds the request URL.
+// redact strips every apikey query parameter (including mixed-case and
+// percent-encoded "=" forms) from an error or log message that may embed a
+// request or redirect URL.
 func redact(message string) string {
-	const prefix = "apikey="
 	var b strings.Builder
 	for {
-		index := strings.Index(message, prefix)
+		index, matchLen := findAPIKeyParam(message)
 		if index < 0 {
 			if b.Len() == 0 {
 				return message
@@ -445,13 +455,51 @@ func redact(message string) string {
 		}
 		b.WriteString(message[:index])
 		b.WriteString("apikey=REDACTED")
-		rest := message[index+len(prefix):]
+		rest := message[index+matchLen:]
 		end := strings.IndexAny(rest, "&\"' \t\r\n)]}>")
 		if end < 0 {
 			return b.String()
 		}
 		message = rest[end:]
 	}
+}
+
+// findAPIKeyParam locates the earliest ASCII case-insensitive occurrence of
+// "apikey=" or "apikey%3d" in s and returns its byte offset and matched length.
+func findAPIKeyParam(s string) (index, matchLen int) {
+	const keyName = "apikey"
+	for i := 0; i+len(keyName)+1 <= len(s); i++ {
+		if !equalFoldASCII(s[i:i+len(keyName)], keyName) {
+			continue
+		}
+		after := s[i+len(keyName):]
+		if after[0] == '=' {
+			return i, len(keyName) + 1
+		}
+		if len(after) >= 3 && equalFoldASCII(after[:3], "%3d") {
+			return i, len(keyName) + 3
+		}
+	}
+	return -1, 0
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // quotaState tracks the Quota Pause window after MDBList reports a spent daily
@@ -546,6 +594,9 @@ func retryAfter(header http.Header, now time.Time) (time.Time, bool) {
 	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
 		if seconds <= 0 {
 			return time.Time{}, false
+		}
+		if seconds >= int64(maxCooldown/time.Second) {
+			return now.Add(maxCooldown), true
 		}
 		return now.Add(time.Duration(seconds) * time.Second), true
 	}
