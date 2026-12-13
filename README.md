@@ -263,7 +263,7 @@ Clearing `Accept-Encoding` only on HTML routes lets `sub_filter` match
 - **Plugin ID:** `bulderi.mdblist-plus`
 - **Capability:** `metadata_provider.v1`, id `mdblist`, with
   `lookup_provider_ids: ["imdb", "tmdb", "tvdb"]` and `bulk_lookup_limit: 100`
-- Builds against `silo-plugin-sdk` v0.35.0 and starts through
+- Builds against `silo-plugin-sdk` (pinned in `go.mod`) and starts through
   `runtime.ServeManifestWithOptions`, which validates the manifest, stamps the
   version and the binary's checksum, and answers `plugin manifest`.
 - Showing declared rating sources needs

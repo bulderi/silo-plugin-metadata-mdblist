@@ -58,6 +58,24 @@ func (r *countingPadReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func newPaddedBodyClient(status int, prefix string, total int64) (*provider.Client, *countingPadReader) {
+	reader := &countingPadReader{
+		prefix:  []byte(prefix),
+		padByte: ' ',
+		total:   total,
+	}
+	client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(reader),
+			Request:    r,
+		}, nil
+	})))
+	client.SetAPIKey("test-key")
+	return client, reader
+}
+
 func TestSecurityRedactionEdgeCases(t *testing.T) {
 	t.Parallel()
 
@@ -158,6 +176,83 @@ func TestSecurityRedactionEdgeCases(t *testing.T) {
 				if !strings.Contains(err.Error(), "apikey=REDACTED") {
 					t.Fatalf("%s batch in-band error = %v, want apikey=REDACTED", id, err)
 				}
+			}
+		})
+	})
+
+	t.Run("raw API key echoed in single JSON error without apikey= prefix is redacted", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			const secret = "raw/secret token&42"
+			queryEscaped := url.QueryEscape(secret)
+			pathEscaped := url.PathEscape(secret)
+			body := `{"error":"invalid credentials: ` + secret + ` (` + queryEscaped + `, ` + pathEscaped + `)"}`
+			transport := newStaticTransport(http.StatusOK, body)
+			client := transport.client(secret)
+
+			_, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if !errors.Is(err, provider.ErrUnusableAnswer) {
+				t.Fatalf("GetMetadata() error = %v, want ErrUnusableAnswer", err)
+			}
+			for _, leaked := range []string{secret, queryEscaped, pathEscaped} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("single JSON error leaked %q: %v", leaked, err)
+				}
+			}
+			if got := strings.Count(err.Error(), "REDACTED"); got != 3 {
+				t.Fatalf("single JSON error redacted %d occurrences, want 3: %v", got, err)
+			}
+		})
+	})
+
+	t.Run("raw API key echoed in batch JSON error without apikey= prefix is redacted", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			const secret = "raw-batch-secret-99"
+			transport := newStaticTransport(http.StatusOK, `{"error":"rejected token `+secret+`"}`)
+			client := transport.client(secret)
+
+			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
+			for id, err := range errs {
+				if !errors.Is(err, provider.ErrUnavailable) {
+					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("%s batch JSON error leaked raw secret: %v", id, err)
+				}
+				if !strings.Contains(err.Error(), "REDACTED") {
+					t.Fatalf("%s batch JSON error = %v, want REDACTED", id, err)
+				}
+			}
+		})
+	})
+
+	t.Run("raw API key in transport error without apikey= prefix is redacted", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			const secret = "raw-transport-secret-77"
+			transport := newScriptedTransport(func(recordedRequest) mockResponse {
+				return mockResponse{err: errors.New("proxy rejected key " + secret)}
+			})
+			client := transport.client(secret)
+
+			_, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if !errors.Is(err, provider.ErrUnavailable) {
+				t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("transport error leaked raw secret: %v", err)
+			}
+			if !strings.Contains(err.Error(), "REDACTED") {
+				t.Fatalf("transport error = %v, want REDACTED", err)
 			}
 		})
 	})
@@ -266,29 +361,16 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 	t.Parallel()
 
 	const (
-		singleLimit = 1 << 20
-		batchLimit  = 8 << 20
+		maxSingleBodyBytes = 1 << 20
+		maxBatchBodyBytes  = 8 << 20
 	)
 
 	t.Run("single response exceeding 1 MiB is rejected without draining stream", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			// Prefix is valid JSON padded with spaces past the 1 MiB limit,
+			// Prefix is valid JSON padded with spaces past the 1 MiB cap,
 			// ensuring silent truncation cannot accidentally parse as success.
-			reader := &countingPadReader{
-				prefix:  []byte(`{"type":"movie","certification":"PG"}`),
-				padByte: ' ',
-				total:   singleLimit + 64*1024,
-			}
-			client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(reader),
-					Request:    r,
-				}, nil
-			})))
-			client.SetAPIKey("test-key")
+			client, reader := newPaddedBodyClient(http.StatusOK, `{"type":"movie","certification":"PG"}`, maxSingleBodyBytes+64*1024)
 
 			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0073195"},
@@ -298,8 +380,8 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 			if result != nil || !errors.Is(err, provider.ErrUnavailable) {
 				t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrUnavailable)", result, err)
 			}
-			if got := reader.read.Load(); got > singleLimit+1 {
-				t.Fatalf("read %d bytes from oversized single body, want at most %d", got, singleLimit+1)
+			if got := reader.read.Load(); got > maxSingleBodyBytes+1 {
+				t.Fatalf("read %d bytes from oversized single body, want at most %d", got, maxSingleBodyBytes+1)
 			}
 		})
 	})
@@ -307,20 +389,7 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 	t.Run("single response at exact 1 MiB limit succeeds", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			reader := &countingPadReader{
-				prefix:  []byte(`{"type":"movie","certification":"PG"}`),
-				padByte: ' ',
-				total:   singleLimit,
-			}
-			client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(reader),
-					Request:    r,
-				}, nil
-			})))
-			client.SetAPIKey("test-key")
+			client, _ := newPaddedBodyClient(http.StatusOK, `{"type":"movie","certification":"PG"}`, maxSingleBodyBytes)
 
 			result, err := client.GetMetadata(context.Background(), provider.Request{
 				ExternalIDs: map[string]string{"imdb": "tt0073195"},
@@ -328,7 +397,7 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 			})
 			synctest.Wait()
 			if err != nil || result == nil || result.ContentRating != "PG" {
-				t.Fatalf("GetMetadata() = (%+v, %v), want PG result at exact limit", result, err)
+				t.Fatalf("GetMetadata() = (%+v, %v), want PG result at exact cap", result, err)
 			}
 		})
 	})
@@ -336,20 +405,8 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 	t.Run("batch response exceeding 8 MiB is rejected without draining stream", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			reader := &countingPadReader{
-				prefix:  []byte("[" + movieBody("tt0000001", 1, 8.1) + "," + movieBody("tt0000002", 2, 8.2) + "]"),
-				padByte: ' ',
-				total:   batchLimit + 64*1024,
-			}
-			client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(reader),
-					Request:    r,
-				}, nil
-			})))
-			client.SetAPIKey("test-key")
+			prefix := "[" + movieBody("tt0000001", 1, 8.1) + "," + movieBody("tt0000002", 2, 8.2) + "]"
+			client, reader := newPaddedBodyClient(http.StatusOK, prefix, maxBatchBodyBytes+64*1024)
 
 			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
 			for id, err := range errs {
@@ -357,8 +414,65 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
 				}
 			}
-			if got := reader.read.Load(); got > batchLimit+1 {
-				t.Fatalf("read %d bytes from oversized batch body, want at most %d", got, batchLimit+1)
+			if got := reader.read.Load(); got > maxBatchBodyBytes+1 {
+				t.Fatalf("read %d bytes from oversized batch body, want at most %d", got, maxBatchBodyBytes+1)
+			}
+		})
+	})
+
+	t.Run("oversized 401 returns ErrKeyRejected without draining stream", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			client, reader := newPaddedBodyClient(http.StatusUnauthorized, `<html>unauthorized`, maxSingleBodyBytes+64*1024)
+
+			result, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if result != nil || !errors.Is(err, provider.ErrKeyRejected) {
+				t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrKeyRejected)", result, err)
+			}
+			if got := reader.read.Load(); got > maxSingleBodyBytes+1 {
+				t.Fatalf("read %d bytes from oversized 401 body, want at most %d", got, maxSingleBodyBytes+1)
+			}
+		})
+	})
+
+	t.Run("oversized 403 returns ErrKeyRejected without draining stream", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			client, reader := newPaddedBodyClient(http.StatusForbidden, `<html>blocked`, maxSingleBodyBytes+64*1024)
+
+			result, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if result != nil || !errors.Is(err, provider.ErrKeyRejected) {
+				t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrKeyRejected)", result, err)
+			}
+			if got := reader.read.Load(); got > maxSingleBodyBytes+1 {
+				t.Fatalf("read %d bytes from oversized 403 body, want at most %d", got, maxSingleBodyBytes+1)
+			}
+		})
+	})
+
+	t.Run("oversized 404 returns not found without draining stream", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			client, reader := newPaddedBodyClient(http.StatusNotFound, `<html>not found`, maxSingleBodyBytes+64*1024)
+
+			result, err := client.GetMetadata(context.Background(), provider.Request{
+				ExternalIDs: map[string]string{"imdb": "tt0073195"},
+				ContentType: "movie",
+			})
+			synctest.Wait()
+			if result != nil || err != nil {
+				t.Fatalf("GetMetadata() = (%+v, %v), want (nil, nil)", result, err)
+			}
+			if got := reader.read.Load(); got > maxSingleBodyBytes+1 {
+				t.Fatalf("read %d bytes from oversized 404 body, want at most %d", got, maxSingleBodyBytes+1)
 			}
 		})
 	})

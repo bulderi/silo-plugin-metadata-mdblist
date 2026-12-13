@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ const (
 	defaultTimeout  = 15 * time.Second
 	maxResponseBody = 1 << 20 // 1 MB for one title
 	maxBatchBody    = 8 << 20 // 8 MB for up to maxBatchSize titles
+	maxDiscardBody  = 4 << 10 // 4 KB drain cap for status-only responses
 
 	// requestBudget bounds one queued lookup from flush to answer, including
 	// the limiter wait. It matches the host's 30s GetMetadata deadline.
@@ -249,63 +251,39 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
 	}
 
-	var elements []json.RawMessage
-	if err := json.Unmarshal(body, &elements); err != nil {
-		// Not the documented array. MDBList reports some failures, the daily
-		// quota among them, as a 200 error object; decoding only the control
-		// fields ensures a mistyped sibling field cannot hide the error. Any
-		// other non-array 200 body (such as an HTML error page) is an outage,
-		// not a batch-size refusal, so splitting it would spend requests for
-		// nothing.
-		if control, ctrlErr := decodeControl(body); ctrlErr == nil && control.Error != "" {
-			return batchReply{outcome: batchFailed}, c.noteInBandError(control.Error, ErrUnavailable)
-		}
+	wanted := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+
+	decodedBatch, err := decodeBatchResponseBody(r, body, wanted, label)
+	if err != nil {
 		log.Printf("mdblist: unexpected answer to %s: %v", label, err)
 		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
+	if decodedBatch.topLevelError != "" {
+		return batchReply{outcome: batchFailed}, c.noteInBandError(decodedBatch.topLevelError, ErrUnavailable)
+	}
 
-	requested := make(map[string]bool, len(ids))
+	answers := make(map[string]lookupResult, len(decodedBatch.entries))
 	for _, id := range ids {
-		requested[id] = true
+		entry, ok := decodedBatch.entries[id]
+		if !ok {
+			continue
+		}
+		if entry.errMsg != "" {
+			answers[id] = lookupResult{err: c.noteInBandError(entry.errMsg, ErrUnusableAnswer)}
+			continue
+		}
+		answers[id] = lookupResult{response: entry.response}
 	}
 
 	var unattributableErr error
-	answers := make(map[string]lookupResult, len(ids))
-	unmatched := 0
-	for _, element := range elements {
-		if bytes.Equal(bytes.TrimSpace(element), []byte("null")) {
-			// A placeholder carries no ID to misplace; its title is unknown.
-			continue
+	for _, msg := range decodedBatch.unattributableErrors {
+		err := c.noteInBandError(msg, ErrUnusableAnswer)
+		if unattributableErr == nil || errors.Is(err, ErrQuotaExhausted) {
+			unattributableErr = err
 		}
-		decoded, err := decodeMedia(element, label)
-		if err != nil {
-			log.Printf("mdblist: decode element in %s: %v", label, err)
-			unmatched++
-			continue
-		}
-		id := answeredID(r, decoded)
-		if decoded.Error != "" {
-			err := c.noteInBandError(decoded.Error, ErrUnusableAnswer)
-			if requested[id] {
-				answers[id] = lookupResult{err: err}
-			} else if unattributableErr == nil || errors.Is(err, ErrQuotaExhausted) {
-				unattributableErr = err
-			}
-			continue
-		}
-		if decoded.Response != nil && !*decoded.Response {
-			if requested[id] {
-				answers[id] = lookupResult{}
-			}
-			continue
-		}
-		if !requested[id] {
-			// An answer that cannot be tied to a requested ID is dropped:
-			// attaching it by position would risk another title's ratings.
-			unmatched++
-			continue
-		}
-		answers[id] = lookupResult{response: decoded}
 	}
 	if unattributableErr != nil {
 		for _, id := range ids {
@@ -318,9 +296,82 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 	return batchReply{
 		outcome:   batchAnswered,
 		answers:   answers,
-		unmatched: unmatched,
+		unmatched: decodedBatch.unmatched,
 		label:     label,
 	}, nil
+}
+
+// batchEntry is one correlated element from a decoded batch response body:
+// a decoded title, an explicit not-found (both fields zero), or an in-band
+// error message attributed to that requested External ID.
+type batchEntry struct {
+	response *mediaResponse
+	errMsg   string
+}
+
+// batchPayload is the decoded result of one batch response body before
+// Client-level error classification, redaction, or Quota Pause side effects.
+type batchPayload struct {
+	topLevelError        string
+	entries              map[string]batchEntry
+	unattributableErrors []string
+	unmatched            int
+}
+
+func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, label string) (batchPayload, error) {
+	var elements []json.RawMessage
+	if err := json.Unmarshal(body, &elements); err != nil {
+		// Not the documented array. MDBList reports some failures, the daily
+		// quota among them, as a 200 error object; decoding only the control
+		// fields ensures a mistyped sibling field cannot hide the error. Any
+		// other non-array 200 body (such as an HTML error page) is an outage,
+		// not a batch-size refusal, so splitting it would spend requests for
+		// nothing.
+		if control, ctrlErr := decodeControl(body); ctrlErr == nil && control.Error != "" {
+			return batchPayload{topLevelError: control.Error}, nil
+		}
+		return batchPayload{}, err
+	}
+
+	payload := batchPayload{
+		entries: make(map[string]batchEntry, len(wanted)),
+	}
+	for _, element := range elements {
+		if bytes.Equal(bytes.TrimSpace(element), []byte("null")) {
+			// A placeholder carries no ID to misplace; its title is unknown.
+			continue
+		}
+		decoded, err := decodeMedia(element, label)
+		if err != nil {
+			log.Printf("mdblist: decode element in %s: %v", label, err)
+			payload.unmatched++
+			continue
+		}
+		id := answeredID(r, decoded)
+		_, isWanted := wanted[id]
+		if decoded.Error != "" {
+			if isWanted {
+				payload.entries[id] = batchEntry{errMsg: decoded.Error}
+			} else {
+				payload.unattributableErrors = append(payload.unattributableErrors, decoded.Error)
+			}
+			continue
+		}
+		if decoded.Response != nil && !*decoded.Response {
+			if isWanted {
+				payload.entries[id] = batchEntry{}
+			}
+			continue
+		}
+		if !isWanted {
+			// An answer that cannot be tied to a requested ID is dropped:
+			// attaching it by position would risk another title's ratings.
+			payload.unmatched++
+			continue
+		}
+		payload.entries[id] = batchEntry{response: decoded}
+	}
+	return payload, nil
 }
 
 // noteInBandError handles an error MDBList sent in a 200 body and returns the
@@ -328,7 +379,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 // exactly as it would for a 429. Any other message wraps other, which the
 // caller picks by what the request covered: one title or a whole batch.
 func (c *Client) noteInBandError(message string, other error) error {
-	message = redact(message)
+	message = c.redactText(message)
 	if strings.Contains(strings.ToLower(message), "limit") {
 		c.quota.pauseForLimit(nil, message)
 		return ErrQuotaExhausted
@@ -382,7 +433,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		msg := redact(err.Error())
+		msg := redactWithKey(err.Error(), apiKey)
 		log.Printf("mdblist: build request for %s: %s", label, msg)
 		return 0, nil, fmt.Errorf("%w: build request: %s", ErrUnavailable, msg)
 	}
@@ -395,18 +446,30 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		// Network trouble or a timeout: MDBList is unreachable.
-		log.Printf("mdblist: %s unreachable: %s", label, redact(err.Error()))
-		return 0, nil, fmt.Errorf("%w: %s", ErrUnavailable, redact(err.Error()))
+		msg := redactWithKey(err.Error(), apiKey)
+		log.Printf("mdblist: %s unreachable: %s", label, msg)
+		return 0, nil, fmt.Errorf("%w: %s", ErrUnavailable, msg)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		log.Printf("mdblist: read %s: %s", label, redact(err.Error()))
-		return 0, nil, fmt.Errorf("%w: %s", ErrUnavailable, redact(err.Error()))
+	c.quota.observe(resp.Header)
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		// Callers decide these statuses without parsing the body, so an
+		// oversized error page must not hide a rejected key or a missing title.
+		// Drain a small bounded prefix so normal short responses keep HTTP
+		// connections reusable without ever allocating or draining a huge body.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, min(limit+1, maxDiscardBody)))
+		return resp.StatusCode, nil, nil
 	}
 
-	c.quota.observe(resp.Header)
+	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		msg := redactWithKey(err.Error(), apiKey)
+		log.Printf("mdblist: read %s: %s", label, msg)
+		return 0, nil, fmt.Errorf("%w: %s", ErrUnavailable, msg)
+	}
+
 	if resp.StatusCode == http.StatusTooManyRequests {
 		var envelope struct {
 			Error string `json:"error"`
@@ -414,7 +477,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 		if int64(len(body)) <= limit {
 			_ = json.Unmarshal(body, &envelope)
 		}
-		c.quota.pauseForLimit(resp.Header, redact(envelope.Error))
+		c.quota.pauseForLimit(resp.Header, redactWithKey(envelope.Error, apiKey))
 		return resp.StatusCode, nil, ErrQuotaExhausted
 	}
 	if int64(len(body)) > limit {
@@ -437,6 +500,60 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 		return errors.New("refusing redirect with userinfo")
 	}
 	return nil
+}
+
+// redactText scrubs any apikey query parameter plus the configured raw,
+// query-escaped, and path-escaped API key from an error or log message.
+func (c *Client) redactText(s string) string {
+	return redactWithKey(s, c.currentAPIKey())
+}
+
+// redactWithKey strips apikey query parameters and then scrubs raw,
+// query-escaped, and path-escaped forms of apiKey (longest-first) so a key
+// echoed outside an apikey= parameter can never reach logs or returned errors.
+func redactWithKey(message, apiKey string) string {
+	message = redact(message)
+	if apiKey == "" {
+		return message
+	}
+
+	variants := make([]string, 0, 3)
+	for _, candidate := range []string{apiKey, url.QueryEscape(apiKey), url.PathEscape(apiKey)} {
+		if candidate != "" && !slices.Contains(variants, candidate) {
+			variants = append(variants, candidate)
+		}
+	}
+	slices.SortFunc(variants, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+
+	const (
+		paramMarker = "apikey=REDACTED"
+		valueMarker = "REDACTED"
+	)
+	pairs := make([]string, 0, (len(variants)+2)*2)
+	paramAdded, valueAdded := false, false
+	for _, v := range variants {
+		if !paramAdded && len(v) <= len(paramMarker) {
+			pairs = append(pairs, paramMarker, paramMarker)
+			paramAdded = true
+		}
+		if !valueAdded && len(v) <= len(valueMarker) {
+			pairs = append(pairs, valueMarker, valueMarker)
+			valueAdded = true
+		}
+		if v == paramMarker || v == valueMarker {
+			continue
+		}
+		pairs = append(pairs, v, valueMarker)
+	}
+	if len(pairs) == 0 {
+		return message
+	}
+	return strings.NewReplacer(pairs...).Replace(message)
 }
 
 // redact strips every apikey query parameter (including mixed-case and

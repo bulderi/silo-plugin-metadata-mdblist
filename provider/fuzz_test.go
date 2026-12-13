@@ -1,8 +1,6 @@
 package provider
 
 import (
-	"bytes"
-	"encoding/json"
 	"io"
 	"log"
 	"math"
@@ -209,46 +207,63 @@ func FuzzBatchPayloadDecode(f *testing.F) {
 		f.Add([]byte(seed), uint8(2))
 	}
 
-	routes := []route{
-		{idProvider: "imdb", mediaType: "movie"},
-		{idProvider: "tmdb", mediaType: "movie"},
-		{idProvider: "tvdb", mediaType: "show"},
+	routes := []struct {
+		route  route
+		wanted map[string]struct{}
+	}{
+		{
+			route:  route{idProvider: "imdb", mediaType: "movie"},
+			wanted: map[string]struct{}{"tt0073195": {}, "tt0903747": {}, "tt0000001": {}},
+		},
+		{
+			route:  route{idProvider: "tmdb", mediaType: "movie"},
+			wanted: map[string]struct{}{"578": {}, "1396": {}},
+		},
+		{
+			route:  route{idProvider: "tvdb", mediaType: "show"},
+			wanted: map[string]struct{}{"81189": {}},
+		},
 	}
 	knownKeys := RatingSourceKeys()
 
 	f.Fuzz(func(t *testing.T, data []byte, routeIdx uint8) {
-		r := routes[int(routeIdx)%len(routes)]
+		target := routes[int(routeIdx)%len(routes)]
+		r := target.route
 
-		var elements []json.RawMessage
-		if err := json.Unmarshal(data, &elements); err != nil {
-			_, _ = decodeControl(data)
+		payload, err := decodeBatchResponseBody(r, data, target.wanted, "fuzz-batch")
+		if err != nil {
 			return
 		}
-		for _, element := range elements {
-			if bytes.Equal(bytes.TrimSpace(element), []byte("null")) {
-				continue
+		if payload.topLevelError != "" {
+			if len(payload.entries) != 0 || len(payload.unattributableErrors) != 0 || payload.unmatched != 0 {
+				t.Fatalf("topLevelError payload carried partial data: %+v", payload)
 			}
-			decoded, err := decodeMedia(element, "fuzz-batch")
-			if err != nil {
-				continue
+			return
+		}
+		if payload.unmatched < 0 {
+			t.Fatalf("negative unmatched count: %d", payload.unmatched)
+		}
+		for id, entry := range payload.entries {
+			if _, ok := target.wanted[id]; !ok {
+				t.Fatalf("correlated unrequested ID %q", id)
 			}
-			id := answeredID(r, decoded)
-			if id != "" {
-				switch r.idProvider {
-				case "imdb":
-					if normalizeIMDbID(id) != id {
-						t.Fatalf("answeredID(%s) = %q is not canonical IMDb ID", r.idProvider, id)
-					}
-				case "tmdb", "tvdb":
-					if normalizeNumericID(id) != id {
-						t.Fatalf("answeredID(%s) = %q is not canonical numeric ID", r.idProvider, id)
-					}
+			switch r.idProvider {
+			case "imdb":
+				if normalizeIMDbID(id) != id {
+					t.Fatalf("correlated ID(%s) = %q is not canonical IMDb ID", r.idProvider, id)
+				}
+			case "tmdb", "tvdb":
+				if normalizeNumericID(id) != id {
+					t.Fatalf("correlated ID(%s) = %q is not canonical numeric ID", r.idProvider, id)
 				}
 			}
-			if decoded.Error != "" || (decoded.Response != nil && !*decoded.Response) {
+			if entry.errMsg != "" && entry.response != nil {
+				t.Fatalf("entry %q has both errMsg and response", id)
+			}
+			if entry.response == nil {
 				continue
 			}
-			result := resultFromResponse(decoded, r.mediaType)
+			result := resultFromResponse(entry.response, r.mediaType)
 			assertValidResult(t, result, r.mediaType, knownKeys)
 		}
 	})
@@ -292,6 +307,25 @@ func FuzzRedact(f *testing.F) {
 		for _, tc := range cases {
 			if got := redact(tc.in); got != tc.want {
 				t.Fatalf("redact(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+
+		// Exercise redactWithKey on arbitrary raw/secret pairs and verify raw,
+		// query-escaped, and path-escaped forms are scrubbed without an apikey= prefix.
+		_ = redactWithKey(raw, secret)
+		marker := "apikey=REDACTED"
+		if len(secret) >= 3 && !strings.ContainsAny(secret, " \t\r\n") {
+			for _, variant := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+				if strings.Contains(marker, variant) {
+					continue
+				}
+				got := redactWithKey("upstream error: "+variant+" failed", secret)
+				if strings.Contains(got, variant) {
+					t.Fatalf("redactWithKey leaked %q in %q", variant, got)
+				}
+				if !strings.Contains(got, "REDACTED") {
+					t.Fatalf("redactWithKey(%q) missing REDACTED marker", got)
+				}
 			}
 		}
 	})
