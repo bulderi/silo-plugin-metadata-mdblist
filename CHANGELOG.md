@@ -9,6 +9,30 @@ version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
 
+## 1.3.0 — 2026-12-13
+
+Based on the official 0.5.2.
+
+- Added AniList rating logo and expansion support in `extras/`
+  (`extras/silo-rating-logos.js`, built from `extras/logos/anilist-icon.svg`)
+  for companion plugins declaring AniList ratings, without changing MDBList's
+  eight-source `manifest.json` cap.
+- Built with Go 1.27.5 and updated dependencies (`silo-plugin-sdk` v0.40.0,
+  `google.golang.org/grpc` v1.86.0, `google.golang.org/protobuf` v1.36.12,
+  `golang.org/x/net` v0.65.0, `golang.org/x/sys` v0.51.0, and `golang.org/x/text`
+  v0.45.0), resolving Go standard library and `x/net` security advisories.
+- Hardened the HTTP client and response parsing: fail-closed response body
+  limits with unified bounded draining for non-429 error statuses, single-pass
+  raw/escaped/in-flight API key redaction (preserving delimiter keys and
+  redaction markers across concurrent key rotation), redirect userinfo
+  confinement, `Retry-After` and vote-count overflow guards, `os.OpenRoot` in
+  `catalogindex`, bounds-checked `int32` conversions, and parser fuzz and
+  security tests.
+- Hardened CI and release workflows with `govulncheck`, `golangci-lint` v2
+  configuration, `actionlint`, `zizmor`, Dependabot, a `go.mod`-aligned Go
+  toolchain with `GOTOOLCHAIN=local` on `ubuntu-latest`, and isolated
+  cold-`GOCACHE` reproducible Sigstore-verified releases.
+
 ## 1.2.0 — 2026-12-11
 
 - Added TVDB as a show-only third lookup fallback after TMDB and IMDb, and
