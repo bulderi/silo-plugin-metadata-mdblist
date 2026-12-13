@@ -4,7 +4,7 @@ BINARY=plugin
 PLATFORMS ?= $(shell jq -r '.supported_platforms[] | "\(.os)/\(.arch)"' manifest.json)
 # This unofficial build takes its version from manifest.json, not from
 # upstream's tags, so Silo shows which build is installed.
-VERSION ?= $(shell jq -r '.version' manifest.json)
+VERSION ?= $(shell jq -r '.version // empty' manifest.json)
 LDFLAGS=-s -w -X main.version=$(VERSION)
 
 build:
