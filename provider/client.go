@@ -198,7 +198,7 @@ func (c *Client) fetchSingle(ctx context.Context, r route, externalID string) (*
 		// A shape we do not recognise is a plugin problem to fix, not a
 		// refresh to fail.
 		log.Printf("mdblist: decode %s: %v", label, err)
-		return nil, fmt.Errorf("%w: %v", ErrUnusableAnswer, err)
+		return nil, fmt.Errorf("%w: %w", ErrUnusableAnswer, err)
 	}
 	if decoded.Error != "" {
 		// MDBList reports a rejected key and its limits with status codes,
@@ -226,7 +226,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 	}{IDs: encodeBatchIDs(r, ids)})
 	if err != nil {
 		log.Printf("mdblist: encode %s: %v", label, err)
-		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: encode batch: %v", ErrUnavailable, err)
+		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: encode batch: %w", ErrUnavailable, err)
 	}
 
 	status, body, err := c.send(ctx, http.MethodPost, path, payload, maxBatchBody, label)
@@ -261,7 +261,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 			return batchReply{outcome: batchFailed}, c.noteInBandError(control.Error, ErrUnavailable)
 		}
 		log.Printf("mdblist: unexpected answer to %s: %v", label, err)
-		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 
 	requested := make(map[string]bool, len(ids))
@@ -361,7 +361,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
 		log.Printf("mdblist: rate limiter declined %s: %v", label, err)
-		return 0, nil, fmt.Errorf("%w: rate limiter: %v", ErrUnavailable, err)
+		return 0, nil, fmt.Errorf("%w: rate limiter: %w", ErrUnavailable, err)
 	}
 	apiKey := c.currentAPIKey()
 	if apiKey == "" {

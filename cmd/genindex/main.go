@@ -33,6 +33,7 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
+	//nolint:gosec // G306: index.json is a public plugin repository index, not sensitive data.
 	if err := os.WriteFile(*out, data, 0o644); err != nil {
 		fail(err)
 	}

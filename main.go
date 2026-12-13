@@ -10,6 +10,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"math"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -176,14 +177,21 @@ func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1
 		ContentRating:    result.ContentRating,
 		Ratings:          ratings,
 		Metadata:         extra,
-		Year:             int32(result.Year),
+		Year:             positiveInt32(result.Year),
 		ReleaseDate:      result.ReleaseDate,
 		FirstAirDate:     result.FirstAirDate,
-		Runtime:          int32(result.Runtime),
+		Runtime:          positiveInt32(result.Runtime),
 		OriginalLanguage: result.OriginalLanguage,
 		Genres:           result.Genres,
 		Status:           result.ShowStatus,
 	}, nil
+}
+
+func positiveInt32(value int) int32 {
+	if value <= 0 || value > math.MaxInt32 {
+		return 0
+	}
+	return int32(value)
 }
 
 // metadataStruct carries what MetadataItem has no typed field for, in the

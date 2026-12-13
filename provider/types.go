@@ -117,13 +117,13 @@ func (id *flexibleID) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	var number json.Number
-	if err := json.Unmarshal(data, &number); err != nil {
-		// An unexpected shape here must not discard an otherwise good body:
-		// the ID is only used to correlate batch answers.
-		*id = ""
+	if err := json.Unmarshal(data, &number); err == nil {
+		*id = flexibleID(normalizeNumericID(number.String()))
 		return nil
 	}
-	*id = flexibleID(normalizeNumericID(number.String()))
+	// An unexpected shape here must not discard an otherwise good body:
+	// the ID is only used to correlate batch answers.
+	*id = ""
 	return nil
 }
 
@@ -137,7 +137,7 @@ func (l *labelList) UnmarshalJSON(data []byte) error {
 	var raw []json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		*l = nil
-		return nil
+		return nil //nolint:nilerr // lenient decode: ignore non-array shapes instead of failing the body
 	}
 
 	labels := make([]string, 0, len(raw))
