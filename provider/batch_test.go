@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -1341,6 +1342,109 @@ func TestKeyChangeDuringHalvingDiscardsOldBatchLimit(t *testing.T) {
 		got := transport.seen()[before:]
 		if len(got) != 1 || got[0].apiKey != "new-key" || len(got[0].ids) != 4 {
 			t.Fatalf("made %d requests, want one batch of four with the new key", len(got))
+		}
+	})
+}
+
+func TestQuotaDuringBatchRetries(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		batch  mockResponse
+		rotate bool
+	}{
+		{name: "same key stays paused", batch: mockResponse{status: http.StatusRequestEntityTooLarge}},
+		{name: "remaining half", batch: mockResponse{status: http.StatusRequestEntityTooLarge}, rotate: true},
+		{name: "remaining fallback", batch: mockResponse{body: "[" + movieBody("tt9999999", 9, 9) + "]"}, rotate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var client *provider.Client
+				transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+					if req.method == http.MethodPost {
+						return tc.batch
+					}
+					if req.apiKey == "old-key" {
+						if tc.rotate {
+							client.SetAPIKey("new-key")
+						}
+						return mockResponse{status: http.StatusTooManyRequests}
+					}
+					return mockResponse{body: movieBody(path.Base(req.path), 1, 8.1)}
+				})
+				client = transport.client("old-key")
+				outcomes := lookupAllOutcomes(client, "imdb", "tt0000001", "tt0000002")
+				requests := transport.seen()
+				want := 2
+				if tc.rotate {
+					want = 3
+				}
+				if len(requests) != want {
+					t.Fatalf("made %d requests, want %d", len(requests), want)
+				}
+				failed := path.Base(requests[1].path)
+				for id, outcome := range outcomes {
+					if !tc.rotate || id == failed {
+						if !errors.Is(outcome.err, provider.ErrQuotaExhausted) {
+							t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, outcome.err)
+						}
+					} else if requests[2].apiKey != "new-key" || outcome.err != nil || resultIMDB(outcome.result) != 8.1 {
+						t.Fatalf("%s did not get an answer with the new key", id)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestLateQuotaErrorDoesNotAbortRemainingChunks(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var client *provider.Client
+		started, resume := make(chan struct{}), make(chan struct{})
+		var transport *mockTransport
+		transport = newScriptedTransport(func(req recordedRequest) mockResponse {
+			switch len(transport.seen()) {
+			case 1:
+				close(started)
+				<-resume
+				return mockResponse{status: http.StatusRequestEntityTooLarge}
+			case 4: // First chunk after the two successful halves.
+				client.SetAPIKey("new-key")
+				return mockResponse{status: http.StatusTooManyRequests}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client = transport.client("old-key")
+
+		// Lower the limit to two while the next four IDs are already queued.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+		}()
+		<-started
+		results := make(chan map[string]metadataOutcome, 1)
+		go func() {
+			results <- lookupAllOutcomes(client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
+		}()
+		synctest.Wait()
+		close(resume)
+		<-done
+		outcomes := <-results
+		requests := transport.seen()
+		if len(requests) != 5 || len(requests[3].ids) != 2 || len(requests[4].ids) != 2 || requests[4].apiKey != "new-key" {
+			t.Fatalf("made %d requests, want the initial three followed by two chunks on different keys", len(requests))
+		}
+		for _, id := range requests[3].ids {
+			if !errors.Is(outcomes[id.(string)].err, provider.ErrQuotaExhausted) {
+				t.Fatalf("%s did not get the old key's quota error", id)
+			}
+		}
+		for _, id := range requests[4].ids {
+			if got := outcomes[id.(string)]; got.err != nil || got.result == nil {
+				t.Fatalf("%s did not get an answer with the new key", id)
+			}
 		}
 	})
 }

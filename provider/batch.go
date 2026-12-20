@@ -289,12 +289,13 @@ func fillError(ids []string, err error) map[string]lookupResult {
 	return results
 }
 
+// Quota errors belong to the key that sent the request. Let send check the
+// current key before each remaining request, including after a key change.
 func isClientAbortError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
 	return ctx.Err() != nil ||
-		errors.Is(err, ErrQuotaExhausted) ||
 		errors.Is(err, ErrKeyRejected) ||
 		errors.Is(err, ErrNotConfigured)
 }
