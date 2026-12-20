@@ -1313,3 +1313,34 @@ func TestTVDBAndTMDBShowLookupsUseSeparateBatchRoutes(t *testing.T) {
 		}
 	})
 }
+
+func TestKeyChangeDuringHalvingDiscardsOldBatchLimit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var client *provider.Client
+		halves := 0
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.apiKey == "old-key" {
+				if len(req.ids) > 2 {
+					return mockResponse{status: http.StatusRequestEntityTooLarge}
+				}
+				halves++
+				if halves == 2 {
+					client.SetAPIKey("new-key")
+				}
+			}
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		client = transport.client("old-key")
+		lookupAll(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003", "tt0000004")
+		before := len(transport.seen())
+		if before != 3 {
+			t.Fatalf("made %d requests, want a refusal and two halves", before)
+		}
+		lookupAll(t, client, "imdb", "tt0000005", "tt0000006", "tt0000007", "tt0000008")
+		got := transport.seen()[before:]
+		if len(got) != 1 || got[0].apiKey != "new-key" || len(got[0].ids) != 4 {
+			t.Fatalf("made %d requests, want one batch of four with the new key", len(got))
+		}
+	})
+}

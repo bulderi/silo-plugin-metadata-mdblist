@@ -126,16 +126,12 @@ func (c *Client) SetAPIKey(apiKey string) {
 	apiKey = strings.TrimSpace(apiKey)
 
 	c.mu.Lock()
-	changed := apiKey != c.key.value
-	if changed {
+	defer c.mu.Unlock()
+	if apiKey != c.key.value {
 		if c.key.quota != nil {
 			c.key.quota.retire()
 		}
 		c.key = clientKey{value: apiKey, quota: &quotaState{}}
-	}
-	c.mu.Unlock()
-
-	if changed {
 		c.batcher.resetLimits()
 	}
 }

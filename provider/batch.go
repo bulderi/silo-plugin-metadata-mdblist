@@ -91,9 +91,10 @@ type batchScheduler struct {
 	fetchSingle singleFetchFunc
 	fetchBatch  batchFetchFunc
 
-	mu     sync.Mutex
-	queues map[route]*batchQueue
-	limits map[route]learnedLimit
+	mu            sync.Mutex
+	queues        map[route]*batchQueue
+	limits        map[route]learnedLimit
+	keyGeneration uint64
 }
 
 func newBatchScheduler(fetchSingle singleFetchFunc, fetchBatch batchFetchFunc) *batchScheduler {
@@ -109,6 +110,7 @@ func newBatchScheduler(fetchSingle singleFetchFunc, fetchBatch batchFetchFunc) *
 // changes so a new account starts back at maxBatchSize.
 func (s *batchScheduler) resetLimits() {
 	s.mu.Lock()
+	s.keyGeneration++
 	clear(s.limits)
 	s.mu.Unlock()
 }
@@ -183,6 +185,7 @@ func (s *batchScheduler) resolve(ctx context.Context, r route, ids []string) (re
 	// The limit may have dropped after this queue filled.
 	s.mu.Lock()
 	limit := s.limitLocked(r)
+	generation := s.keyGeneration
 	s.mu.Unlock()
 	if len(ids) > limit {
 		return s.resolveChunks(ctx, r, ids, limit)
@@ -219,7 +222,7 @@ func (s *batchScheduler) resolve(ctx context.Context, r route, ids []string) (re
 		left[id] = result
 	}
 	if leftAccepted && rightAccepted {
-		s.lowerLimit(r, len(ids)-half)
+		s.lowerLimit(r, len(ids)-half, generation)
 	}
 	return left, false
 }
@@ -312,13 +315,14 @@ func (s *batchScheduler) limitLocked(r route) int {
 	return maxBatchSize
 }
 
-func (s *batchScheduler) lowerLimit(r route, limit int) {
+func (s *batchScheduler) lowerLimit(r route, limit int, generation uint64) {
 	if limit < 1 {
 		limit = 1
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if limit < s.limitLocked(r) {
+	// A key change during the refused request or either retry invalidates the limit.
+	if generation == s.keyGeneration && limit < s.limitLocked(r) {
 		s.limits[r] = learnedLimit{size: limit, until: time.Now().Add(batchLimitTTL)}
 		log.Printf("mdblist: batch limit for %s lowered to %d", r.label(), limit)
 	}
