@@ -586,3 +586,59 @@ func TestLateQuotaFailuresLogOncePerBatch(t *testing.T) {
 		t.Fatalf("got %d rate limit logs, want one per batch (2)", got)
 	}
 }
+
+// Advance the synthetic clock between log writes, as processing a batch takes
+// time in production even when all its entries report the same limit.
+type slowQuotaLog struct {
+	strings.Builder
+}
+
+func (l *slowQuotaLog) Write(p []byte) (int, error) {
+	time.Sleep(time.Millisecond)
+	return l.Builder.Write(p)
+}
+
+func TestCurrentKeyLogsOnePausePerBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		last  string
+		pause time.Duration
+	}{
+		{"repeated burst limit", "API request limit reached", time.Minute},
+		{"longer daily limit", "Daily limit reached", 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var logs slowQuotaLog
+				defer log.SetOutput(log.Writer())
+				log.SetOutput(&logs)
+				body := `[{"ids":{"imdb":"tt0000001"},"error":"API request limit reached"},` +
+					`{"error":"API request limit reached"},{"error":"` + tc.last + `"}]`
+				transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+					if req.method == http.MethodGet {
+						return mockResponse{body: movieBody("tt0073195", 1, 8.1)}
+					}
+					return mockResponse{body: body}
+				})
+				client := transport.client("test-key")
+				for id, err := range lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002", "tt0000003") {
+					if !errors.Is(err, provider.ErrQuotaExhausted) {
+						t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, err)
+					}
+				}
+				if got := strings.Count(logs.String(), "pausing requests until"); got != 1 {
+					t.Fatalf("got %d pause logs, want one", got)
+				}
+				time.Sleep(tc.pause - time.Second)
+				lookupOne(t, client)
+				if got := len(transport.seen()); got != 1 {
+					t.Fatalf("made %d requests before the longest pause expired, want 1", got)
+				}
+				time.Sleep(time.Second)
+				if resultIMDB(lookupOne(t, client)) != 8.1 {
+					t.Fatal("lookups did not resume after the pause expired")
+				}
+			})
+		})
+	}
+}
