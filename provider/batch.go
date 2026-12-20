@@ -295,9 +295,11 @@ func isClientAbortError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	return ctx.Err() != nil ||
-		errors.Is(err, ErrKeyRejected) ||
-		errors.Is(err, ErrNotConfigured)
+	if ctx.Err() != nil || errors.Is(err, ErrNotConfigured) {
+		return true
+	}
+	rejection, ok := errors.AsType[*keyRejection](err)
+	return ok && !rejection.quota.isRetired()
 }
 
 func batchAbortError(ctx context.Context, ids []string, results map[string]lookupResult) error {

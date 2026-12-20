@@ -1346,14 +1346,31 @@ func TestKeyChangeDuringHalvingDiscardsOldBatchLimit(t *testing.T) {
 	})
 }
 
-func TestQuotaDuringBatchRetries(t *testing.T) {
+func TestKeyErrorDuringBatchRetries(t *testing.T) {
 	t.Parallel()
+	for _, tc := range []struct {
+		status  int
+		wantErr error
+	}{
+		{http.StatusTooManyRequests, provider.ErrQuotaExhausted},
+		{http.StatusUnauthorized, provider.ErrKeyRejected},
+		{http.StatusForbidden, provider.ErrKeyRejected},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			testKeyErrorDuringBatchRetries(t, tc.status, tc.wantErr)
+			t.Run("remaining chunks", func(t *testing.T) { testRemainingChunks(t, tc.status, tc.wantErr) })
+		})
+	}
+}
+
+func testKeyErrorDuringBatchRetries(t *testing.T, status int, wantErr error) {
+	t.Helper()
 	for _, tc := range []struct {
 		name   string
 		batch  mockResponse
 		rotate bool
 	}{
-		{name: "same key stays paused", batch: mockResponse{status: http.StatusRequestEntityTooLarge}},
+		{name: "same key stops retries", batch: mockResponse{status: http.StatusRequestEntityTooLarge}},
 		{name: "remaining half", batch: mockResponse{status: http.StatusRequestEntityTooLarge}, rotate: true},
 		{name: "remaining fallback", batch: mockResponse{body: "[" + movieBody("tt9999999", 9, 9) + "]"}, rotate: true},
 	} {
@@ -1368,7 +1385,7 @@ func TestQuotaDuringBatchRetries(t *testing.T) {
 						if tc.rotate {
 							client.SetAPIKey("new-key")
 						}
-						return mockResponse{status: http.StatusTooManyRequests}
+						return mockResponse{status: status}
 					}
 					return mockResponse{body: movieBody(path.Base(req.path), 1, 8.1)}
 				})
@@ -1385,8 +1402,8 @@ func TestQuotaDuringBatchRetries(t *testing.T) {
 				failed := path.Base(requests[1].path)
 				for id, outcome := range outcomes {
 					if !tc.rotate || id == failed {
-						if !errors.Is(outcome.err, provider.ErrQuotaExhausted) {
-							t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, outcome.err)
+						if !errors.Is(outcome.err, wantErr) {
+							t.Fatalf("%s error = %v, want %v", id, outcome.err, wantErr)
 						}
 					} else if requests[2].apiKey != "new-key" || outcome.err != nil || resultIMDB(outcome.result) != 8.1 {
 						t.Fatalf("%s did not get an answer with the new key", id)
@@ -1397,8 +1414,8 @@ func TestQuotaDuringBatchRetries(t *testing.T) {
 	}
 }
 
-func TestLateQuotaErrorDoesNotAbortRemainingChunks(t *testing.T) {
-	t.Parallel()
+func testRemainingChunks(t *testing.T, status int, wantErr error) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		var client *provider.Client
 		started, resume := make(chan struct{}), make(chan struct{})
@@ -1411,7 +1428,7 @@ func TestLateQuotaErrorDoesNotAbortRemainingChunks(t *testing.T) {
 				return mockResponse{status: http.StatusRequestEntityTooLarge}
 			case 4: // First chunk after the two successful halves.
 				client.SetAPIKey("new-key")
-				return mockResponse{status: http.StatusTooManyRequests}
+				return mockResponse{status: status}
 			}
 			return mockResponse{body: batchMovieBodies(req.ids)}
 		})
@@ -1437,8 +1454,8 @@ func TestLateQuotaErrorDoesNotAbortRemainingChunks(t *testing.T) {
 			t.Fatalf("made %d requests, want the initial three followed by two chunks on different keys", len(requests))
 		}
 		for _, id := range requests[3].ids {
-			if !errors.Is(outcomes[id.(string)].err, provider.ErrQuotaExhausted) {
-				t.Fatalf("%s did not get the old key's quota error", id)
+			if !errors.Is(outcomes[id.(string)].err, wantErr) {
+				t.Fatalf("%s did not get the old key's error %v", id, wantErr)
 			}
 		}
 		for _, id := range requests[4].ids {

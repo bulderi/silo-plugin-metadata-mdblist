@@ -192,7 +192,7 @@ func (c *Client) fetchSingle(ctx context.Context, r route, externalID string) (*
 	case status == http.StatusNotFound:
 		return nil, nil
 	case status == http.StatusUnauthorized, status == http.StatusForbidden:
-		return nil, rejected(status)
+		return nil, key.rejected(status)
 	case status >= 500:
 		log.Printf("mdblist: HTTP %d for %s", status, label)
 		return nil, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
@@ -250,7 +250,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 		log.Printf("mdblist: HTTP %d for %s; retrying in smaller requests", status, label)
 		return batchReply{outcome: batchRejected}, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return batchReply{outcome: batchFailed}, rejected(status)
+		return batchReply{outcome: batchFailed}, key.rejected(status)
 	}
 	if status >= 400 {
 		log.Printf("mdblist: HTTP %d for %s", status, label)
@@ -396,16 +396,25 @@ func (key clientKey) noteInBandError(message string, other error) error {
 	return fmt.Errorf("%w: %s", other, message)
 }
 
+// A rejection identifies the key by its quota state without retaining the secret.
+type keyRejection struct {
+	status int
+	quota  *quotaState
+}
+
+func (e *keyRejection) Error() string { return fmt.Sprintf("%v: HTTP %d", ErrKeyRejected, e.status) }
+func (e *keyRejection) Unwrap() error { return ErrKeyRejected }
+
 // rejected logs a 401 or 403 and returns the failure. A 403 can also be
 // Cloudflare refusing the request rather than MDBList refusing the key, so
 // the message names both.
-func rejected(status int) error {
+func (key clientKey) rejected(status int) error {
 	if status == http.StatusUnauthorized {
-		log.Printf("mdblist: API key rejected (HTTP 401); provider is contributing nothing")
+		log.Printf("mdblist: API key rejected (HTTP 401)")
 	} else {
-		log.Printf("mdblist: request refused (HTTP 403): the API key was rejected or the request was blocked upstream; provider is contributing nothing")
+		log.Printf("mdblist: request refused (HTTP 403): the API key was rejected or the request was blocked upstream")
 	}
-	return fmt.Errorf("%w: HTTP %d", ErrKeyRejected, status)
+	return &keyRejection{status: status, quota: key.quota}
 }
 
 // send runs one request against defaultBaseURL through the API key check, the
@@ -634,6 +643,12 @@ func (q *quotaState) active() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return time.Now().Before(q.cooldownUntil)
+}
+
+func (q *quotaState) isRetired() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.retired
 }
 
 // retire suppresses pause notifications from responses to a previous key.
