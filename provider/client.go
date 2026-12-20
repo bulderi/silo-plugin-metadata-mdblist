@@ -84,11 +84,16 @@ type Client struct {
 	limiter    *rate.Limiter
 	userAgent  string
 
-	mu     sync.RWMutex
-	apiKey string
+	mu  sync.RWMutex
+	key clientKey
 
-	quota   quotaState
 	batcher *batchScheduler
+}
+
+// Each request keeps the key and its quota together, even across key changes.
+type clientKey struct {
+	value string
+	quota *quotaState
 }
 
 // NewClient builds a client with no API key; Configure supplies one later.
@@ -121,20 +126,24 @@ func (c *Client) SetAPIKey(apiKey string) {
 	apiKey = strings.TrimSpace(apiKey)
 
 	c.mu.Lock()
-	changed := apiKey != c.apiKey
-	c.apiKey = apiKey
+	changed := apiKey != c.key.value
+	if changed {
+		if c.key.quota != nil {
+			c.key.quota.retire()
+		}
+		c.key = clientKey{value: apiKey, quota: &quotaState{}}
+	}
 	c.mu.Unlock()
 
 	if changed {
-		c.quota.reset()
 		c.batcher.resetLimits()
 	}
 }
 
-func (c *Client) currentAPIKey() string {
+func (c *Client) currentAPIKey() clientKey {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.apiKey
+	return c.key
 }
 
 // fetchMedia looks up one title on r. A nil response with a nil error means
@@ -145,14 +154,15 @@ func (c *Client) fetchMedia(ctx context.Context, r route, externalID string) (*m
 		return nil, nil
 	}
 
-	if c.currentAPIKey() == "" {
+	key := c.currentAPIKey()
+	if key.value == "" {
 		// Not configured yet. The host logs this quietly; nothing here does.
 		return nil, ErrNotConfigured
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if c.quota.active() {
+	if key.quota.active() {
 		// The quota is spent; the pause was logged when it began.
 		return nil, ErrQuotaExhausted
 	}
@@ -177,7 +187,7 @@ func (c *Client) fetchSingle(ctx context.Context, r route, externalID string) (*
 	)
 	label := r.label() + "/" + externalID
 
-	status, body, apiKey, err := c.send(ctx, http.MethodGet, path, nil, maxResponseBody, label)
+	status, body, key, err := c.send(ctx, http.MethodGet, path, nil, maxResponseBody, label)
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +215,7 @@ func (c *Client) fetchSingle(ctx context.Context, r route, externalID string) (*
 	if decoded.Error != "" {
 		// MDBList reports a rejected key and its limits with status codes,
 		// so an error answering one title is about that title.
-		return nil, c.noteInBandError(apiKey, decoded.Error, ErrUnusableAnswer)
+		return nil, key.noteInBandError(decoded.Error, ErrUnusableAnswer)
 	}
 	if decoded.Response != nil && !*decoded.Response {
 		return nil, nil
@@ -231,7 +241,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: encode batch: %w", ErrUnavailable, err)
 	}
 
-	status, body, apiKey, err := c.send(ctx, http.MethodPost, path, payload, maxBatchBody, label)
+	status, body, key, err := c.send(ctx, http.MethodPost, path, payload, maxBatchBody, label)
 	if err != nil {
 		return batchReply{outcome: batchFailed}, err
 	}
@@ -262,7 +272,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if decodedBatch.topLevelError != "" {
-		return batchReply{outcome: batchFailed}, c.noteInBandError(apiKey, decodedBatch.topLevelError, ErrUnavailable)
+		return batchReply{outcome: batchFailed}, key.noteInBandError(decodedBatch.topLevelError, ErrUnavailable)
 	}
 
 	answers := make(map[string]lookupResult, len(decodedBatch.entries))
@@ -272,7 +282,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 			continue
 		}
 		if entry.errMsg != "" {
-			answers[id] = lookupResult{err: c.noteInBandError(apiKey, entry.errMsg, ErrUnusableAnswer)}
+			answers[id] = lookupResult{err: key.noteInBandError(entry.errMsg, ErrUnusableAnswer)}
 			continue
 		}
 		answers[id] = lookupResult{response: entry.response}
@@ -280,7 +290,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 
 	var unattributableErr error
 	for _, msg := range decodedBatch.unattributableErrors {
-		err := c.noteInBandError(apiKey, msg, ErrUnusableAnswer)
+		err := key.noteInBandError(msg, ErrUnusableAnswer)
 		if unattributableErr == nil || errors.Is(err, ErrQuotaExhausted) {
 			unattributableErr = err
 		}
@@ -375,15 +385,15 @@ func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, l
 }
 
 // noteInBandError handles an error MDBList sent in a 200 body and returns the
-// failure it amounts to. It redacts using the exact in-flight apiKey sent with
+// failure it amounts to. It redacts using the exact in-flight key sent with
 // the request so concurrent key rotation or clearing cannot leak it. When the
 // message is a rate or quota limit, the client pauses exactly as it would for
 // a 429. Any other message wraps other, which the caller picks by what the
 // request covered: one title or a whole batch.
-func (c *Client) noteInBandError(apiKey, message string, other error) error {
-	message = redactWithKey(message, apiKey)
+func (key clientKey) noteInBandError(message string, other error) error {
+	message = redactWithKey(message, key.value)
 	if strings.Contains(strings.ToLower(message), "limit") {
-		c.quota.pauseForLimit(nil, message)
+		key.quota.pauseForLimit(nil, message)
 		return ErrQuotaExhausted
 	}
 	log.Printf("mdblist: %s", message)
@@ -404,32 +414,33 @@ func rejected(status int) error {
 
 // send runs one request against defaultBaseURL through the API key check, the
 // quota pause, and the rate limiter, records what the response says about the
-// remaining quota, and returns the exact in-flight apiKey used for the request
+// remaining quota, and returns the exact in-flight key used for the request
 // so callers can redact echoed keys even after concurrent rotation. err is set
 // when there is no response worth reading: no key, paused, limiter refused,
 // transport failure, or 429.
-func (c *Client) send(ctx context.Context, method, path string, payload []byte, limit int64, label string) (status int, body []byte, apiKey string, err error) {
-	if c.currentAPIKey() == "" {
-		return 0, nil, "", ErrNotConfigured
+func (c *Client) send(ctx context.Context, method, path string, payload []byte, limit int64, label string) (status int, body []byte, key clientKey, err error) {
+	key = c.currentAPIKey()
+	if key.value == "" {
+		return 0, nil, clientKey{}, ErrNotConfigured
 	}
-	if c.quota.active() {
-		return 0, nil, "", ErrQuotaExhausted
+	if key.quota.active() {
+		return 0, nil, clientKey{}, ErrQuotaExhausted
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
 		log.Printf("mdblist: rate limiter declined %s: %v", label, err)
-		return 0, nil, "", fmt.Errorf("%w: rate limiter: %w", ErrUnavailable, err)
+		return 0, nil, clientKey{}, fmt.Errorf("%w: rate limiter: %w", ErrUnavailable, err)
 	}
-	apiKey = c.currentAPIKey()
-	if apiKey == "" {
+	key = c.currentAPIKey()
+	if key.value == "" {
 		// The key may have been cleared while this request waited its turn.
-		return 0, nil, "", ErrNotConfigured
+		return 0, nil, clientKey{}, ErrNotConfigured
 	}
-	if c.quota.active() {
+	if key.quota.active() {
 		// The pause may have begun while this request waited its turn.
-		return 0, nil, "", ErrQuotaExhausted
+		return 0, nil, clientKey{}, ErrQuotaExhausted
 	}
 
-	endpoint := defaultBaseURL + path + "?apikey=" + url.QueryEscape(apiKey)
+	endpoint := defaultBaseURL + path + "?apikey=" + url.QueryEscape(key.value)
 
 	var reader io.Reader
 	if payload != nil {
@@ -437,9 +448,9 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		msg := redactWithKey(err.Error(), apiKey)
+		msg := redactWithKey(err.Error(), key.value)
 		log.Printf("mdblist: build request for %s: %s", label, msg)
-		return 0, nil, "", fmt.Errorf("%w: build request: %s", ErrUnavailable, msg)
+		return 0, nil, clientKey{}, fmt.Errorf("%w: build request: %s", ErrUnavailable, msg)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
@@ -450,27 +461,27 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		// Network trouble or a timeout: MDBList is unreachable.
-		msg := redactWithKey(err.Error(), apiKey)
+		msg := redactWithKey(err.Error(), key.value)
 		log.Printf("mdblist: %s unreachable: %s", label, msg)
-		return 0, nil, "", fmt.Errorf("%w: %s", ErrUnavailable, msg)
+		return 0, nil, clientKey{}, fmt.Errorf("%w: %s", ErrUnavailable, msg)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	c.quota.observe(resp.Header)
+	key.quota.observe(resp.Header)
 	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusTooManyRequests {
 		// Callers decide every non-429 4xx/5xx status without parsing the body,
 		// so an oversized error page must not hide the HTTP status or waste
 		// memory buffering it. Drain a small bounded prefix so normal short
 		// responses keep HTTP connections reusable.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, min(limit+1, maxDiscardBody)))
-		return resp.StatusCode, nil, apiKey, nil
+		return resp.StatusCode, nil, key, nil
 	}
 
 	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		msg := redactWithKey(err.Error(), apiKey)
+		msg := redactWithKey(err.Error(), key.value)
 		log.Printf("mdblist: read %s: %s", label, msg)
-		return 0, nil, "", fmt.Errorf("%w: %s", ErrUnavailable, msg)
+		return 0, nil, clientKey{}, fmt.Errorf("%w: %s", ErrUnavailable, msg)
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -480,14 +491,14 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 		if int64(len(body)) <= limit {
 			_ = json.Unmarshal(body, &envelope)
 		}
-		c.quota.pauseForLimit(resp.Header, redactWithKey(envelope.Error, apiKey))
-		return resp.StatusCode, nil, "", ErrQuotaExhausted
+		key.quota.pauseForLimit(resp.Header, redactWithKey(envelope.Error, key.value))
+		return resp.StatusCode, nil, clientKey{}, ErrQuotaExhausted
 	}
 	if int64(len(body)) > limit {
 		log.Printf("mdblist: read %s: response body exceeded %d bytes", label, limit)
-		return 0, nil, "", fmt.Errorf("%w: response body exceeded %d bytes", ErrUnavailable, limit)
+		return 0, nil, clientKey{}, fmt.Errorf("%w: response body exceeded %d bytes", ErrUnavailable, limit)
 	}
-	return resp.StatusCode, body, apiKey, nil
+	return resp.StatusCode, body, key, nil
 }
 
 // checkRedirect keeps every outbound request on https://api.mdblist.com so a
@@ -620,6 +631,7 @@ func equalFoldASCII(a, b string) bool {
 type quotaState struct {
 	mu            sync.Mutex
 	cooldownUntil time.Time
+	retired       bool
 }
 
 func (q *quotaState) active() bool {
@@ -628,9 +640,10 @@ func (q *quotaState) active() bool {
 	return time.Now().Before(q.cooldownUntil)
 }
 
-func (q *quotaState) reset() {
+// retire suppresses pause notifications from responses to a previous key.
+func (q *quotaState) retire() {
 	q.mu.Lock()
-	q.cooldownUntil = time.Time{}
+	q.retired = true
 	q.mu.Unlock()
 }
 
@@ -643,7 +656,7 @@ func (q *quotaState) pauseUntil(until time.Time, reason string) {
 	}
 
 	q.mu.Lock()
-	extended := until.After(q.cooldownUntil)
+	extended := !q.retired && until.After(q.cooldownUntil)
 	if extended {
 		q.cooldownUntil = until
 	}

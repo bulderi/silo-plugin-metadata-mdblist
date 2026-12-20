@@ -441,3 +441,54 @@ func TestRateLimiterPacesConcurrentRoutes(t *testing.T) {
 		}
 	})
 }
+
+func TestInFlightResponseCannotPauseNewKey(t *testing.T) {
+	t.Parallel()
+	const limit = `{"error":"API request limit reached"}`
+	for _, tc := range []struct {
+		name        string
+		response    mockResponse
+		batch       bool
+		wantSuccess bool
+	}{
+		{name: "headers", wantSuccess: true, response: mockResponse{body: movieBody("tt0000001", 1, 8.1), headers: http.Header{
+			"X-Ratelimit-Remaining": {"0"},
+			"X-Ratelimit-Reset":     {"4102444800"},
+		}}},
+		{name: "429", response: mockResponse{status: http.StatusTooManyRequests}},
+		{name: "single error", response: mockResponse{body: limit}},
+		{name: "batch error", batch: true, response: mockResponse{body: limit}},
+		{name: "matched error", batch: true, response: mockResponse{body: `[{"ids":{"imdb":"tt0000001"},"error":"API request limit reached"}]`}},
+		{name: "unmatched error", batch: true, response: mockResponse{body: "[" + limit + "]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var client *provider.Client
+				transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+					if req.apiKey == "old-key" {
+						client.SetAPIKey("new-key")
+						return tc.response
+					}
+					return mockResponse{body: movieBody("tt0000003", 3, 8.2)}
+				})
+				client = transport.client("old-key")
+				ids := []string{"tt0000001"}
+				if tc.batch {
+					ids = append(ids, "tt0000002")
+				}
+				first := lookupAllOutcomes(client, "imdb", ids...)[ids[0]]
+				if tc.wantSuccess {
+					if resultIMDB(first.result) != 8.1 {
+						t.Fatalf("last successful lookup = %+v", first)
+					}
+				} else if !errors.Is(first.err, provider.ErrQuotaExhausted) {
+					t.Fatalf("old key error = %v, want ErrQuotaExhausted", first.err)
+				}
+				next := lookupAllOutcomes(client, "imdb", "tt0000003")["tt0000003"]
+				if next.err != nil || resultIMDB(next.result) != 8.2 {
+					t.Fatalf("new key lookup = (%+v, %v), want immediate answer", next.result, next.err)
+				}
+			})
+		})
+	}
+}
