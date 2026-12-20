@@ -9,6 +9,18 @@ version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
 
+## 1.3.1 — 2026-12-20
+
+Based on the official 0.5.2.
+
+- Changing the MDBList API key now clears the old account's quota pause and
+  batch limits even when requests are still in flight. Late responses from the
+  old key can no longer reinstate those limits.
+- Pending lookups in a split batch continue with the new key if the old key
+  hits a rate limit or is rejected. Titles already sent keep their own results.
+- Repeated quota errors in a batch now produce one log entry for the longest
+  pause. Late quota errors from a previous key are logged once per response.
+
 ## 1.3.0 — 2026-12-13
 
 Based on the official 0.5.2.
