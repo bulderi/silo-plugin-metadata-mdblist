@@ -550,3 +550,39 @@ func TestLateQuotaFailureIsLoggedWithoutPausing(t *testing.T) {
 		})
 	}
 }
+
+// Capture the global logger serially. Two batches share the same retired key,
+// but each failed HTTP request should produce one log entry.
+func TestLateQuotaFailuresLogOncePerBatch(t *testing.T) {
+	var logs strings.Builder
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		resume := make(chan struct{})
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			started <- struct{}{}
+			<-resume
+			return mockResponse{body: `[{"ids":{"imdb":"` + req.ids[0].(string) + `"},"error":"Daily limit reached"},{"error":"Daily limit reached"}]`}
+		})
+		client := transport.client("old-key")
+		results := make(chan map[string]metadataOutcome, 2)
+		for _, ids := range [][]string{{"tt0000001", "tt0000002"}, {"tt0000003", "tt0000004"}} {
+			go func() { results <- lookupAllOutcomes(client, "imdb", ids...) }()
+			<-started
+		}
+		client.SetAPIKey("new-key")
+
+		for range 2 {
+			resume <- struct{}{}
+			for id, outcome := range <-results {
+				if !errors.Is(outcome.err, provider.ErrQuotaExhausted) {
+					t.Fatalf("%s error = %v, want ErrQuotaExhausted", id, outcome.err)
+				}
+			}
+		}
+	})
+	if got := strings.Count(logs.String(), "rate limited"); got != 2 {
+		t.Fatalf("got %d rate limit logs, want one per batch (2)", got)
+	}
+}

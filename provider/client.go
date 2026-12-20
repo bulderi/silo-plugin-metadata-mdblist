@@ -211,7 +211,7 @@ func (c *Client) fetchSingle(ctx context.Context, r route, externalID string) (*
 	if decoded.Error != "" {
 		// MDBList reports a rejected key and its limits with status codes,
 		// so an error answering one title is about that title.
-		return nil, key.noteInBandError(decoded.Error, ErrUnusableAnswer)
+		return nil, key.noteInBandError(decoded.Error, ErrUnusableAnswer, logLateQuota)
 	}
 	if decoded.Response != nil && !*decoded.Response {
 		return nil, nil
@@ -268,9 +268,11 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if decodedBatch.topLevelError != "" {
-		return batchReply{outcome: batchFailed}, key.noteInBandError(decodedBatch.topLevelError, ErrUnavailable)
+		return batchReply{outcome: batchFailed}, key.noteInBandError(decodedBatch.topLevelError, ErrUnavailable, logLateQuota)
 	}
 
+	// Matched and unmatched errors can report the same limit for one request.
+	logLateBatchQuota := sync.OnceFunc(logLateQuota)
 	answers := make(map[string]lookupResult, len(decodedBatch.entries))
 	for _, id := range ids {
 		entry, ok := decodedBatch.entries[id]
@@ -278,7 +280,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 			continue
 		}
 		if entry.errMsg != "" {
-			answers[id] = lookupResult{err: key.noteInBandError(entry.errMsg, ErrUnusableAnswer)}
+			answers[id] = lookupResult{err: key.noteInBandError(entry.errMsg, ErrUnusableAnswer, logLateBatchQuota)}
 			continue
 		}
 		answers[id] = lookupResult{response: entry.response}
@@ -286,7 +288,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 
 	var unattributableErr error
 	for _, msg := range decodedBatch.unattributableErrors {
-		err := key.noteInBandError(msg, ErrUnusableAnswer)
+		err := key.noteInBandError(msg, ErrUnusableAnswer, logLateBatchQuota)
 		if unattributableErr == nil || errors.Is(err, ErrQuotaExhausted) {
 			unattributableErr = err
 		}
@@ -386,10 +388,10 @@ func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, l
 // message is a rate or quota limit, the client pauses exactly as it would for
 // a 429. Any other message wraps other, which the caller picks by what the
 // request covered: one title or a whole batch.
-func (key clientKey) noteInBandError(message string, other error) error {
+func (key clientKey) noteInBandError(message string, other error, onLateQuota func()) error {
 	message = redactWithKey(message, key.value)
 	if strings.Contains(strings.ToLower(message), "limit") {
-		key.quota.pauseForLimit(nil, message)
+		key.quota.pauseForLimit(nil, message, onLateQuota)
 		return ErrQuotaExhausted
 	}
 	log.Printf("mdblist: %s", message)
@@ -496,7 +498,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 		if int64(len(body)) <= limit {
 			_ = json.Unmarshal(body, &envelope)
 		}
-		key.quota.pauseForLimit(resp.Header, redactWithKey(envelope.Error, key.value))
+		key.quota.pauseForLimit(resp.Header, redactWithKey(envelope.Error, key.value), logLateQuota)
 		return resp.StatusCode, nil, clientKey{}, ErrQuotaExhausted
 	}
 	if int64(len(body)) > limit {
@@ -702,7 +704,7 @@ func (q *quotaState) observe(header http.Header) {
 // body. It honours Retry-After when there is one; MDBList sends it for both
 // the daily quota and the five-minute burst limit and names which in the
 // error message. header may be nil.
-func (q *quotaState) pauseForLimit(header http.Header, message string) {
+func (q *quotaState) pauseForLimit(header http.Header, message string, onLateQuota func()) {
 	reason := "rate limited"
 	if message != "" {
 		reason = "rate limited (" + message + ")"
@@ -718,8 +720,12 @@ func (q *quotaState) pauseForLimit(header http.Header, message string) {
 		}
 	}
 	if !q.pauseUntil(until, reason) {
-		log.Print("mdblist: request with a previous API key was rate limited")
+		onLateQuota()
 	}
+}
+
+func logLateQuota() {
+	log.Print("mdblist: request with a previous API key was rate limited")
 }
 
 // retryAfter reads Retry-After in either of its forms: delay seconds, which
