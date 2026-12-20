@@ -445,29 +445,55 @@ func TestRateLimiterPacesConcurrentRoutes(t *testing.T) {
 
 func TestInFlightResponseCannotPauseNewKey(t *testing.T) {
 	t.Parallel()
-	const limit = `{"error":"API request limit reached"}`
-	for _, tc := range []struct {
-		name        string
-		response    mockResponse
-		batch       bool
-		wantSuccess bool
+	for _, rotation := range []struct {
+		name string
+		keys []string
 	}{
-		{name: "headers", wantSuccess: true, response: mockResponse{body: movieBody("tt0000001", 1, 8.1), headers: http.Header{
-			"X-Ratelimit-Remaining": {"0"},
-			"X-Ratelimit-Reset":     {"4102444800"},
-		}}},
-		{name: "429", response: mockResponse{status: http.StatusTooManyRequests}},
-		{name: "single error", response: mockResponse{body: limit}},
-		{name: "batch error", batch: true, response: mockResponse{body: limit}},
-		{name: "matched error", batch: true, response: mockResponse{body: `[{"ids":{"imdb":"tt0000001"},"error":"API request limit reached"}]`}},
-		{name: "unmatched error", batch: true, response: mockResponse{body: "[" + limit + "]"}},
+		{"replace", []string{"new-key"}},
+		{"replace and restore", []string{"new-key", "old-key"}},
+		{"clear and restore", []string{"", "old-key"}},
+	} {
+		t.Run(rotation.name, func(t *testing.T) {
+			testInFlightQuotaResponses(t, rotation.keys)
+		})
+	}
+}
+
+func testInFlightQuotaResponses(t *testing.T, keys []string) {
+	t.Helper()
+	const limit = `{"error":"API request limit reached"}`
+	headers := http.Header{
+		"X-Ratelimit-Remaining": {"0"},
+		"X-Ratelimit-Reset":     {"4102444800"},
+	}
+	for _, tc := range []struct {
+		name     string
+		response mockResponse
+		batch    bool
+		wantErr  error
+	}{
+		{name: "headers", response: mockResponse{body: movieBody("tt0000001", 1, 8.1), headers: headers}},
+		{name: "batch headers", batch: true, response: mockResponse{body: "[" + movieBody("tt0000001", 1, 8.1) + "]", headers: headers}},
+		{name: "401 headers", response: mockResponse{status: http.StatusUnauthorized, headers: headers}, wantErr: provider.ErrKeyRejected},
+		{name: "batch 401 headers", batch: true, response: mockResponse{status: http.StatusUnauthorized, headers: headers}, wantErr: provider.ErrKeyRejected},
+		{name: "500 headers", response: mockResponse{status: http.StatusInternalServerError, headers: headers}, wantErr: provider.ErrUnavailable},
+		{name: "batch 500 headers", batch: true, response: mockResponse{status: http.StatusInternalServerError, headers: headers}, wantErr: provider.ErrUnavailable},
+		{name: "429", response: mockResponse{status: http.StatusTooManyRequests}, wantErr: provider.ErrQuotaExhausted},
+		{name: "batch 429", batch: true, response: mockResponse{status: http.StatusTooManyRequests}, wantErr: provider.ErrQuotaExhausted},
+		{name: "single error", response: mockResponse{body: limit}, wantErr: provider.ErrQuotaExhausted},
+		{name: "batch error", batch: true, response: mockResponse{body: limit}, wantErr: provider.ErrQuotaExhausted},
+		{name: "matched error", batch: true, response: mockResponse{body: `[{"ids":{"imdb":"tt0000001"},"error":"API request limit reached"}]`}, wantErr: provider.ErrQuotaExhausted},
+		{name: "unmatched error", batch: true, response: mockResponse{body: "[" + limit + "]"}, wantErr: provider.ErrQuotaExhausted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var client *provider.Client
-				transport := newScriptedTransport(func(req recordedRequest) mockResponse {
-					if req.apiKey == "old-key" {
-						client.SetAPIKey("new-key")
+				var transport *mockTransport
+				transport = newScriptedTransport(func(recordedRequest) mockResponse {
+					if len(transport.seen()) == 1 {
+						for _, key := range keys {
+							client.SetAPIKey(key)
+						}
 						return tc.response
 					}
 					return mockResponse{body: movieBody("tt0000003", 3, 8.2)}
@@ -478,16 +504,19 @@ func TestInFlightResponseCannotPauseNewKey(t *testing.T) {
 					ids = append(ids, "tt0000002")
 				}
 				first := lookupAllOutcomes(client, "imdb", ids...)[ids[0]]
-				if tc.wantSuccess {
-					if resultIMDB(first.result) != 8.1 {
-						t.Fatalf("last successful lookup = %+v", first)
-					}
-				} else if !errors.Is(first.err, provider.ErrQuotaExhausted) {
-					t.Fatalf("old key error = %v, want ErrQuotaExhausted", first.err)
+				if !errors.Is(first.err, tc.wantErr) {
+					t.Fatalf("old key error = %v, want %v", first.err, tc.wantErr)
+				}
+				if tc.wantErr == nil && resultIMDB(first.result) != 8.1 {
+					t.Fatalf("last successful lookup = %+v", first)
 				}
 				next := lookupAllOutcomes(client, "imdb", "tt0000003")["tt0000003"]
 				if next.err != nil || resultIMDB(next.result) != 8.2 {
 					t.Fatalf("new key lookup = (%+v, %v), want immediate answer", next.result, next.err)
+				}
+				requests := transport.seen()
+				if len(requests) != 2 || requests[1].apiKey != keys[len(keys)-1] {
+					t.Fatal("expected one follow-up request with the current key")
 				}
 			})
 		})
