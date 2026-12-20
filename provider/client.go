@@ -659,15 +659,19 @@ func (q *quotaState) retire() {
 }
 
 // pauseUntil parks outbound requests until the given time, logging only when
-// the pause begins or grows.
-func (q *quotaState) pauseUntil(until time.Time, reason string) {
+// the pause begins or grows. It returns false if the key was replaced.
+func (q *quotaState) pauseUntil(until time.Time, reason string) bool {
 	now := time.Now()
 	if until.After(now.Add(maxCooldown)) {
 		until = now.Add(maxCooldown)
 	}
 
 	q.mu.Lock()
-	extended := !q.retired && until.After(q.cooldownUntil)
+	if q.retired {
+		q.mu.Unlock()
+		return false
+	}
+	extended := until.After(q.cooldownUntil)
 	if extended {
 		q.cooldownUntil = until
 	}
@@ -676,6 +680,7 @@ func (q *quotaState) pauseUntil(until time.Time, reason string) {
 	if extended {
 		log.Printf("mdblist: %s; pausing requests until %s", reason, until.UTC().Format(time.RFC3339))
 	}
+	return true
 }
 
 // observe reads the daily-quota headers MDBList sends on every successful
@@ -704,17 +709,17 @@ func (q *quotaState) pauseForLimit(header http.Header, message string) {
 	}
 
 	now := time.Now()
-	if until, ok := retryAfter(header, now); ok {
-		q.pauseUntil(until, reason)
-		return
+	until, ok := retryAfter(header, now)
+	if !ok {
+		until = now.Add(defaultRetryAfter)
+		if strings.Contains(strings.ToLower(message), "daily") {
+			// The daily quota resets at 00:00 UTC.
+			until = now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+		}
 	}
-	if strings.Contains(strings.ToLower(message), "daily") {
-		// The daily quota resets at 00:00 UTC.
-		midnight := now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
-		q.pauseUntil(midnight, reason)
-		return
+	if !q.pauseUntil(until, reason) {
+		log.Print("mdblist: request with a previous API key was rate limited")
 	}
-	q.pauseUntil(now.Add(defaultRetryAfter), reason)
 }
 
 // retryAfter reads Retry-After in either of its forms: delay seconds, which

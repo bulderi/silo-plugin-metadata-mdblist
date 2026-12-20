@@ -3,6 +3,7 @@ package provider_test
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -489,6 +490,34 @@ func TestInFlightResponseCannotPauseNewKey(t *testing.T) {
 					t.Fatalf("new key lookup = (%+v, %v), want immediate answer", next.result, next.err)
 				}
 			})
+		})
+	}
+}
+
+// This test captures the process-wide logger and must run serially.
+func TestLateQuotaFailureIsLoggedWithoutPausing(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var logs strings.Builder
+			defer log.SetOutput(log.Writer())
+			log.SetOutput(&logs)
+			synctest.Test(t, func(t *testing.T) {
+				var client *provider.Client
+				transport := newScriptedTransport(func(recordedRequest) mockResponse {
+					client.SetAPIKey("new-key")
+					return mockResponse{status: status, body: `{"error":"Daily limit reached for old-key"}`}
+				})
+				client = transport.client("old-key")
+				outcome := lookupAllOutcomes(client, "imdb", "tt0000001")["tt0000001"]
+				if !errors.Is(outcome.err, provider.ErrQuotaExhausted) {
+					t.Fatalf("got %v, want ErrQuotaExhausted", outcome.err)
+				}
+			})
+			got := logs.String()
+			if !strings.Contains(got, "rate limited") || strings.Contains(got, "pausing") ||
+				strings.Contains(got, "old-key") || strings.Contains(got, "new-key") {
+				t.Fatalf("expected a safe rate limit log without a pause announcement, got %q", got)
+			}
 		})
 	}
 }
