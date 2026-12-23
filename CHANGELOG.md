@@ -9,6 +9,24 @@ version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
 
+## 1.4.1 — 2026-12-23
+
+Based on the official 0.5.2.
+
+Security hardening. Each problem needed MDBList itself, or someone in control of
+its answers, to send malformed data. None exposed the API key.
+
+- A batch answer with millions of tiny elements could make the plugin allocate
+  gigabytes of memory and write millions of log lines. An answer with more than
+  400 elements is now treated as an outage.
+- A certification, language, status, genre or date that Silo's database cannot
+  store made Silo lose the whole update of that title, other providers' data
+  included. Such values are now dropped, and a title keeps at most 50 genres.
+- Error text from MDBList is cut at 500 bytes in log lines and in replies to
+  Silo.
+- Line breaks and other control characters in that text become spaces, so an
+  answer cannot forge entries in Silo's log.
+
 ## 1.4.0 — 2026-12-23
 
 Based on the official 0.5.2.
