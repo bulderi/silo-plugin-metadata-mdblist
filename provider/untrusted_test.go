@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -167,5 +168,25 @@ func TestOverlongBatchAnswerIsRefusedCheaply(t *testing.T) {
 				t.Errorf("decoding logged %d lines", lines)
 			}
 		})
+	}
+}
+
+// TestUnstorableTextIsDropped covers values Silo's database refuses. One of them
+// fails the whole write, which also loses what other providers found.
+func TestUnstorableTextIsDropped(t *testing.T) {
+	long := strings.Repeat("x", 10_000)
+	genres := []string{"Horror", "Sci\u00a0Fi", "a\x00b", long}
+	for i := range 1000 {
+		genres = append(genres, strconv.Itoa(i))
+	}
+	for _, bad := range []string{"P\x00G", "P\nG", long} {
+		response := mediaResponse{Certification: bad, Language: bad, Status: bad, Genres: genres, Released: "0000-01-01"}
+		got := resultFromResponse(&response, "show")
+		if got.ContentRating != "" || got.OriginalLanguage != "" || got.ShowStatus != "" || got.FirstAirDate != "" {
+			t.Errorf("%.10q was kept: %.200v", bad, got)
+		}
+		if len(got.Genres) != maxLabels || got.Genres[0] != "Horror" || got.Genres[1] != "Sci\u00a0Fi" || got.Genres[2] != "0" {
+			t.Errorf("got %d genres starting %.40q", len(got.Genres), got.Genres[:min(3, len(got.Genres))])
+		}
 	}
 }

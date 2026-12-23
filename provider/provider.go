@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // route identifies one MDBList Lookup route: External IDs are only batchable
@@ -188,8 +189,8 @@ func resultFromResponse(response *mediaResponse, mediaType string) *Result {
 	}
 
 	result := &Result{
-		ContentRating:    strings.TrimSpace(response.Certification),
-		OriginalLanguage: strings.ToLower(strings.TrimSpace(response.Language)),
+		ContentRating:    cleanText(response.Certification),
+		OriginalLanguage: strings.ToLower(cleanText(response.Language)),
 		Genres:           cleanLabels(response.Genres),
 	}
 
@@ -199,7 +200,7 @@ func resultFromResponse(response *mediaResponse, mediaType string) *Result {
 	released := releaseDate(response.Released)
 	if mediaType == "show" {
 		result.FirstAirDate = released
-		result.ShowStatus = strings.TrimSpace(response.Status)
+		result.ShowStatus = cleanText(response.Status)
 	} else {
 		result.ReleaseDate = released
 		// A show's runtime is not a per-episode figure, so only a movie's
@@ -222,21 +223,42 @@ func resultFromResponse(response *mediaResponse, mediaType string) *Result {
 	return result
 }
 
-// releaseDate keeps a date only in the host's YYYY-MM-DD form.
+// releaseDate keeps a date only in the host's YYYY-MM-DD form. PostgreSQL has no
+// year 0, which Go accepts.
 func releaseDate(value string) string {
 	value = strings.TrimSpace(value)
-	if _, err := time.Parse(time.DateOnly, value); err != nil {
+	if date, err := time.Parse(time.DateOnly, value); err != nil || date.Year() == 0 {
 		return ""
 	}
 	return value
 }
 
-// cleanLabels trims, drops empties and removes case-insensitive duplicates.
+const (
+	maxTextBytes = 100 // longest descriptive value kept
+	maxLabels    = 50  // genres kept for one title
+)
+
+// cleanText trims a descriptive value and drops one Silo's database would
+// refuse: PostgreSQL stores no NUL and indexes no overlong text, and a refused
+// value fails the write of the whole title, other providers' data included.
+func cleanText(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) > maxTextBytes || strings.ContainsFunc(value, unicode.IsControl) {
+		return ""
+	}
+	return value
+}
+
+// cleanLabels cleans each value, drops empties and case-insensitive duplicates,
+// and keeps at most maxLabels.
 func cleanLabels(values []string) []string {
 	var labels []string
 	seen := make(map[string]struct{}, len(values))
 	for _, value := range values {
-		value = strings.TrimSpace(value)
+		if len(labels) == maxLabels {
+			break
+		}
+		value = cleanText(value)
 		key := strings.ToLower(value)
 		if value == "" {
 			continue
