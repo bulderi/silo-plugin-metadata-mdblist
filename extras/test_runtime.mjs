@@ -1198,6 +1198,46 @@ test("deep-link capabilities fetch deduplicates concurrent calls, forwards auth 
   );
 });
 
+test("refreshes expired capabilities while the title loads instead of after it", async () => {
+  const pendingItems = [];
+  let capCalls = 0;
+  const { window, advanceTime, runScript } = createDom({
+    fetchImpl: (input) => {
+      if (input.endsWith("/api/v2/capabilities/ratings")) {
+        capCalls += 1;
+        return Promise.resolve(jsonResponse({ state: "available", sources: ALL_CAPABILITY_SOURCES }));
+      }
+      const item = deferred();
+      pendingItems.push(() =>
+        item.resolve(
+          jsonResponse({
+            ratings: [{ source: "imdb", name: "IMDb", score: 81, display: "8.1" }],
+            rating_sources: [
+              { source: "imdb", score: 81 },
+              { source: "metacritic", score: 87 },
+            ],
+          }),
+        ),
+      );
+      return item.promise;
+    },
+  });
+  runScript();
+
+  const first = window.fetch("/api/v2/catalog/items/item-1");
+  assert.equal(capCalls, 0, "a page that never needed capabilities does not ask early");
+  pendingItems.shift()();
+  assert.equal((await (await first).json()).ratings.length, 2);
+  assert.equal(capCalls, 1);
+
+  advanceTime(61_000);
+  const second = window.fetch("/api/v2/catalog/items/item-2");
+  assert.equal(capCalls, 2, "asks while the title is still loading");
+  pendingItems.shift()();
+  assert.equal((await (await second).json()).ratings.length, 2);
+  assert.equal(capCalls, 2, "reuses that answer");
+});
+
 test("fails open on errors, non-JSON, cross-origin URLs, non-GET requests, and item sub-routes", async () => {
   let capFetches = 0;
   let capMode = "ok";

@@ -42,7 +42,7 @@ DEFAULT_MANIFEST = REPO_ROOT / "manifest.json"
 DEFAULT_LOGOS_DIR = EXTRAS / "logos"
 DEFAULT_RUNTIME_TEMPLATE = EXTRAS / "runtime.js"
 DEFAULT_OUTPUT_JS = EXTRAS / "silo-rating-logos.js"
-SCRIPT_VERSION = "2.2.0"
+SCRIPT_VERSION = "2.2.1"
 
 SVG_NS = "http://www.w3.org/2000/svg"
 XLINK_NS = "http://www.w3.org/1999/xlink"

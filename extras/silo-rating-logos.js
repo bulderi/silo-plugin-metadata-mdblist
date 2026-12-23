@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Silo Rating Logos (MDBList Ratings Plus)
 // @namespace    https://github.com/bulderi/silo-plugin-metadata-mdblist
-// @version      2.2.0
+// @version      2.2.1
 // @description  Show all enabled Silo rating sources on title pages with embedded SVG logos (zero external network requests).
 // @match        https://silo.example.com/*
 // @run-at       document-start
@@ -521,6 +521,14 @@
         });
       }
 
+      // A page that has expanded ratings before will need fresh capabilities
+      // again, so replace an expired answer while the item itself loads.
+      function refreshExpired(reqOpts, origin) {
+        if (cached && getCached() === null) {
+          ensure(reqOpts, origin);
+        }
+      }
+
       function observe(reqPromise) {
         const settledReq = Promise.resolve(reqPromise);
         const tracked = trackInFlight(async () => {
@@ -533,7 +541,7 @@
         });
       }
 
-      return { invalidate, ensure, observe };
+      return { invalidate, ensure, refreshExpired, observe };
     }
 
     const capabilities = createCapabilitiesCache();
@@ -612,6 +620,7 @@
         if (action.kind === "capabilities") {
           return capabilities.observe(reqPromise);
         }
+        capabilities.refreshExpired(action.reqOpts, action.origin);
         return expandItemDetailResponse(reqPromise, action.reqOpts, action.origin);
       };
     } catch (_) {
