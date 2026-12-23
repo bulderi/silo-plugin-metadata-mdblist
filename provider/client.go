@@ -35,6 +35,7 @@ const (
 	maxResponseBody = 1 << 20 // 1 MB for one title
 	maxBatchBody    = 8 << 20 // 8 MB for up to maxBatchSize titles
 	maxDiscardBody  = 4 << 10 // 4 KB drain cap for status-only responses
+	maxErrorText    = 500     // bytes of upstream text in one error or log line
 
 	// requestBudget bounds one queued lookup from flush to answer, including
 	// the limiter wait. It matches the host's 30s GetMetadata deadline.
@@ -405,6 +406,7 @@ func (key clientKey) noteInBandError(message string, other error, limit *respons
 		limit.observe(nil, message)
 		return ErrQuotaExhausted
 	}
+	message = clip(message)
 	log.Printf("mdblist: %s", message)
 	return fmt.Errorf("%w: %s", other, message)
 }
@@ -466,7 +468,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		msg := upstreamText(err.Error(), key.value)
+		msg := clip(upstreamText(err.Error(), key.value))
 		log.Printf("mdblist: build request for %s: %s", label, msg)
 		return 0, nil, clientKey{}, fmt.Errorf("%w: build request: %s", ErrUnavailable, msg)
 	}
@@ -479,7 +481,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		// Network trouble or a timeout: MDBList is unreachable.
-		msg := upstreamText(err.Error(), key.value)
+		msg := clip(upstreamText(err.Error(), key.value))
 		log.Printf("mdblist: %s unreachable: %s", label, msg)
 		return 0, nil, clientKey{}, fmt.Errorf("%w: %s", ErrUnavailable, msg)
 	}
@@ -497,7 +499,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 
 	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		msg := upstreamText(err.Error(), key.value)
+		msg := clip(upstreamText(err.Error(), key.value))
 		log.Printf("mdblist: read %s: %s", label, msg)
 		return 0, nil, clientKey{}, fmt.Errorf("%w: %s", ErrUnavailable, msg)
 	}
@@ -546,6 +548,16 @@ func upstreamText(message, apiKey string) string {
 		}
 		return ' '
 	}, redactWithKey(message, apiKey))
+}
+
+// clip shortens text that is about to be logged or returned, since one error can
+// answer a whole batch of lookups. Clip only after redacting, so a cut cannot
+// leave part of the key behind, and after reading what the text says.
+func clip(text string) string {
+	if len(text) <= maxErrorText {
+		return text
+	}
+	return strings.ToValidUTF8(text[:maxErrorText], "") + "…"
 }
 
 // redactWithKey scrubs raw, query-escaped, and path-escaped forms of apiKey
@@ -730,7 +742,7 @@ func (l *responseLimit) observe(header http.Header, message string) {
 	}
 	if until.After(l.until) {
 		l.until = until
-		l.message = message
+		l.message = clip(message)
 	}
 }
 

@@ -87,7 +87,7 @@ func decodeMedia(data []byte, label string) (*mediaResponse, error) {
 	if controlErr != nil {
 		return nil, controlErr
 	}
-	log.Printf("mdblist: %s: ignoring a mistyped field: %v", label, err)
+	log.Printf("mdblist: %s: ignoring a mistyped field: %s", label, clip(err.Error()))
 	decoded.controlEnvelope = control
 	return &decoded, nil
 }

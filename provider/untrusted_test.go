@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"unicode/utf8"
 )
 
 // answerWith returns a client whose every request gets the same answer.
@@ -87,4 +88,57 @@ func TestUpstreamErrorCannotForgeLogLines(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUpstreamErrorTextIsBounded guards against one huge message being copied
+// to the log and to every lookup that shared a batch. What the message says must
+// still count when the part that says it is cut off.
+func TestUpstreamErrorTextIsBounded(t *testing.T) {
+	const maxText = 1 << 10
+	padding := strings.Repeat("é", 200_000)
+	for _, tt := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"error body", http.StatusOK, errorBody(t, padding), ErrUnusableAnswer},
+		{"limit in a 200 body", http.StatusOK, errorBody(t, padding+" daily limit"), ErrQuotaExhausted},
+		{"429 body", http.StatusTooManyRequests, errorBody(t, padding), ErrQuotaExhausted},
+		{"redirect", http.StatusFound, "", ErrUnavailable},
+		{"mistyped number", http.StatusOK, `{"year":` + strings.Repeat("9", 200_000) + `}`, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			synctest.Test(t, func(t *testing.T) {
+				client := NewClient(WithTransport(redirectAnswer{
+					staticAnswer: staticAnswer{status: tt.status, body: tt.body},
+					location:     "https://other.example/" + strings.Repeat("x", 200_000),
+				}))
+				client.SetAPIKey("test-key")
+				_, err := lookupMovie(client)
+				if !errors.Is(err, tt.want) {
+					t.Fatalf("GetMetadata() error = %.200v, want %v", err, tt.want)
+				}
+				if err != nil && len(err.Error()) > maxText {
+					t.Errorf("error is %d bytes, want at most %d", len(err.Error()), maxText)
+				}
+			})
+			if logs.Len() == 0 || logs.Len() > maxText || !utf8.Valid(logs.Bytes()) {
+				t.Errorf("log is %d bytes, want valid UTF-8 of at most %d", logs.Len(), maxText)
+			}
+		})
+	}
+}
+
+// redirectAnswer adds a Location header, which only a redirect status uses.
+type redirectAnswer struct {
+	staticAnswer
+	location string
+}
+
+func (a redirectAnswer) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := a.staticAnswer.RoundTrip(r)
+	resp.Header.Set("Location", a.location)
+	return resp, err
 }
