@@ -125,20 +125,11 @@ func (s *metadataServer) ResolveImageURLs(context.Context, *pluginv1.ResolveImag
 // checksum, answers the "manifest" subcommand, and runs the SDK's Runtime
 // server, which wires the host broker and hands saved settings to configure.
 func main() {
-	server := &metadataServer{client: newClient()}
+	server := &metadataServer{client: provider.NewClient(provider.WithVersion(version))}
 	runtime.ServeManifestWithOptions(manifestJSON, version,
 		runtime.CapabilityServers{MetadataProvider: server},
 		runtime.WithConfigure(server.configure),
 	)
-}
-
-// newClient builds the MDBList client with a User-Agent naming this build.
-func newClient() *provider.Client {
-	userAgent := "silo-plugin-metadata-mdblist"
-	if version != "" {
-		userAgent += "/" + version
-	}
-	return provider.NewClient(provider.WithUserAgent(userAgent))
 }
 
 // apiKeyFromConfig reads the "account" config entry declared in

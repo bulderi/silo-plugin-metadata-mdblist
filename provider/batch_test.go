@@ -321,7 +321,7 @@ func TestLoneLookupUsesTheSingleRoute(t *testing.T) {
 		transport := newScriptedTransport(func(recordedRequest) mockResponse {
 			return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
 		})
-		client := transport.client("test-key", provider.WithUserAgent("silo-plugin-metadata-mdblist/1.2.3"))
+		client := transport.client("test-key", provider.WithVersion("1.2.3"))
 
 		answers := lookupAll(t, client, "imdb", "tt0073195")
 

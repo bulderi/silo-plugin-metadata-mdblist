@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"maps"
 	"sync"
 	"time"
 )
@@ -52,25 +53,15 @@ type lookupResult struct {
 	err      error
 }
 
-// batchOutcome classifies one batch wire request.
-type batchOutcome int
-
-const (
-	// batchAnswered means the returned map is MDBList's answer; an ID absent
-	// from it is unknown unless unmatched > 0 triggers single-lookup fallback.
-	batchAnswered batchOutcome = iota
-	// batchRejected means MDBList refused the request itself (too many IDs,
-	// an ID form the endpoint does not take), so smaller requests may work.
-	batchRejected
-	// batchFailed means nothing more can be learned now: outage, quota,
-	// rejected key. The accompanying error says which.
-	batchFailed
-)
-
 // batchReply is the wire result of one batch POST, before any single-lookup
-// fallback for unmatched answers.
+// fallback for unmatched answers. An error in its place means nothing more can
+// be learned now: outage, quota, rejected key.
 type batchReply struct {
-	outcome   batchOutcome
+	// rejected means MDBList refused the request itself (too many IDs, an ID
+	// form the endpoint does not take), so smaller requests may work.
+	rejected bool
+	// answers is what MDBList said. An ID absent from it is unknown, unless
+	// unmatched > 0 calls for single lookups.
 	answers   map[string]lookupResult
 	unmatched int
 	label     string
@@ -205,14 +196,16 @@ func (s *batchScheduler) resolve(ctx context.Context, r route, ids []string) (re
 	}
 
 	reply, err := s.fetchBatch(ctx, r, ids)
-	switch reply.outcome {
-	case batchAnswered:
+	if err != nil {
+		results = make(map[string]lookupResult, len(ids))
+		fillError(results, ids, err)
+		return results, false
+	}
+	if !reply.rejected {
 		if reply.unmatched > 0 {
 			s.fallbackUnmatched(ctx, r, ids, reply.answers, reply.unmatched, reply.label)
 		}
 		return reply.answers, allSucceeded(reply.answers)
-	case batchFailed:
-		return fillError(ids, err), false
 	}
 
 	// MDBList refused the batch itself: try the two halves, which at one ID
@@ -225,15 +218,11 @@ func (s *batchScheduler) resolve(ctx context.Context, r route, ids []string) (re
 	leftIDs, rightIDs := ids[:half], ids[half:]
 	left, leftAccepted := s.resolve(ctx, r, leftIDs)
 	if abortErr := batchAbortError(ctx, leftIDs, left); abortErr != nil {
-		for _, id := range rightIDs {
-			left[id] = lookupResult{err: abortErr}
-		}
+		fillError(left, rightIDs, abortErr)
 		return left, false
 	}
 	right, rightAccepted := s.resolve(ctx, r, rightIDs)
-	for id, result := range right {
-		left[id] = result
-	}
+	maps.Copy(left, right)
 	if leftAccepted && rightAccepted {
 		s.lowerLimit(r, len(ids)-half, generation)
 	}
@@ -243,22 +232,16 @@ func (s *batchScheduler) resolve(ctx context.Context, r route, ids []string) (re
 func (s *batchScheduler) resolveChunks(ctx context.Context, r route, ids []string, limit int) (map[string]lookupResult, bool) {
 	results := make(map[string]lookupResult, len(ids))
 	accepted := true
-	var abortErr error
-	for start := 0; start < len(ids); start += limit {
-		chunkIDs := ids[start:min(start+limit, len(ids))]
-		if abortErr != nil {
-			for _, id := range chunkIDs {
-				results[id] = lookupResult{err: abortErr}
-			}
-			accepted = false
-			continue
-		}
+	for len(ids) > 0 {
+		chunkIDs := ids[:min(limit, len(ids))]
+		ids = ids[len(chunkIDs):]
 		chunk, ok := s.resolve(ctx, r, chunkIDs)
-		for id, result := range chunk {
-			results[id] = result
-		}
+		maps.Copy(results, chunk)
 		accepted = accepted && ok
-		abortErr = batchAbortError(ctx, chunkIDs, chunk)
+		if abortErr := batchAbortError(ctx, chunkIDs, chunk); abortErr != nil && len(ids) > 0 {
+			fillError(results, ids, abortErr)
+			return results, false
+		}
 	}
 	return results, accepted
 }
@@ -294,12 +277,10 @@ func allSucceeded(answers map[string]lookupResult) bool {
 	return true
 }
 
-func fillError(ids []string, err error) map[string]lookupResult {
-	results := make(map[string]lookupResult, len(ids))
+func fillError(results map[string]lookupResult, ids []string, err error) {
 	for _, id := range ids {
 		results[id] = lookupResult{err: err}
 	}
-	return results
 }
 
 // Quota errors belong to the key that sent the request. Let send check the
@@ -332,9 +313,6 @@ func (s *batchScheduler) limitLocked(r route) int {
 }
 
 func (s *batchScheduler) lowerLimit(r route, limit int, generation uint64) {
-	if limit < 1 {
-		limit = 1
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// A key change during the refused request or either retry invalidates the limit.

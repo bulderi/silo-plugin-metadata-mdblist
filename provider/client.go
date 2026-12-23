@@ -25,9 +25,9 @@ const (
 	defaultBaseURL  = "https://" + defaultBaseHost
 )
 
-// defaultUserAgent identifies the plugin to MDBList, which sits behind
-// Cloudflare; main.go appends the build version.
-const defaultUserAgent = "silo-plugin-metadata-mdblist"
+// baseUserAgent identifies the plugin to MDBList, which sits behind Cloudflare;
+// WithVersion appends the build version.
+const baseUserAgent = "silo-plugin-metadata-mdblist"
 
 const (
 	defaultTimeout  = 15 * time.Second // one title's request
@@ -54,17 +54,16 @@ type Option func(*Client)
 // http.DefaultTransport; tests inject an in-memory RoundTripper.
 func WithTransport(transport http.RoundTripper) Option {
 	return func(c *Client) {
-		if transport != nil {
-			c.httpClient.Transport = transport
-		}
+		c.httpClient.Transport = transport
 	}
 }
 
-// WithUserAgent sets the User-Agent sent with every request.
-func WithUserAgent(userAgent string) Option {
+// WithVersion names the build in the User-Agent sent with every request. An
+// empty version leaves it unnamed.
+func WithVersion(version string) Option {
 	return func(c *Client) {
-		if userAgent = strings.TrimSpace(userAgent); userAgent != "" {
-			c.userAgent = userAgent
+		if version != "" {
+			c.userAgent = baseUserAgent + "/" + version
 		}
 	}
 }
@@ -105,13 +104,11 @@ func NewClient(opts ...Option) *Client {
 		// tier, on top of the daily quota: 3.33 a second. Three a second with
 		// a burst of three stays under it however the window boundaries fall.
 		limiter:   rate.NewLimiter(3, 3),
-		userAgent: defaultUserAgent,
+		userAgent: baseUserAgent,
 	}
 	c.batcher = newBatchScheduler(c.fetchSingle, c.fetchBatch)
 	for _, opt := range opts {
-		if opt != nil {
-			opt(c)
-		}
+		opt(c)
 	}
 	return c
 }
@@ -144,10 +141,6 @@ func (c *Client) currentAPIKey() clientKey {
 // "no data", which is a normal outcome; an error says why MDBList could not
 // answer (see errors.go).
 func (c *Client) fetchMedia(ctx context.Context, r route, externalID string) (*mediaResponse, error) {
-	if r.idProvider == "" || r.mediaType == "" || externalID == "" {
-		return nil, nil
-	}
-
 	key := c.currentAPIKey()
 	if key.value == "" {
 		// Not configured yet. The host logs this quietly; nothing here does.
@@ -233,12 +226,12 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 	}{IDs: encodeBatchIDs(r, ids)})
 	if err != nil {
 		log.Printf("mdblist: encode %s: %v", label, err)
-		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: encode batch: %w", ErrUnavailable, err)
+		return batchReply{}, fmt.Errorf("%w: encode batch: %w", ErrUnavailable, err)
 	}
 
 	status, body, key, err := c.send(ctx, http.MethodPost, path, payload, maxBatchBody, label)
 	if err != nil {
-		return batchReply{outcome: batchFailed}, err
+		return batchReply{}, err
 	}
 
 	switch status {
@@ -247,13 +240,13 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 		// The request itself was refused: too many IDs, an ID form the
 		// endpoint does not take, or no batch route for this account.
 		log.Printf("mdblist: HTTP %d for %s; retrying in smaller requests", status, label)
-		return batchReply{outcome: batchRejected}, nil
+		return batchReply{rejected: true}, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return batchReply{outcome: batchFailed}, key.rejected(status)
+		return batchReply{}, key.rejected(status)
 	}
 	if status >= 400 {
 		log.Printf("mdblist: HTTP %d for %s", status, label)
-		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
+		return batchReply{}, fmt.Errorf("%w: HTTP %d", ErrUnavailable, status)
 	}
 
 	wanted := make(map[string]struct{}, len(ids))
@@ -264,7 +257,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 	decodedBatch, err := decodeBatchResponseBody(r, body, wanted, label)
 	if err != nil {
 		log.Printf("mdblist: unexpected answer to %s: %v", label, err)
-		return batchReply{outcome: batchFailed}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return batchReply{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	// Matched and unmatched errors belong to one response. Apply its longest
 	// pause once, even if several titles report the same limit.
@@ -272,7 +265,7 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 	if decodedBatch.topLevelError != "" {
 		err := key.noteInBandError(decodedBatch.topLevelError, ErrUnavailable, &limit)
 		key.quota.pauseForLimit(limit)
-		return batchReply{outcome: batchFailed}, err
+		return batchReply{}, err
 	}
 
 	answers := make(map[string]lookupResult, len(decodedBatch.entries))
@@ -302,10 +295,9 @@ func (c *Client) fetchBatch(ctx context.Context, r route, ids []string) (batchRe
 				answers[id] = lookupResult{err: unattributableErr}
 			}
 		}
-		return batchReply{outcome: batchAnswered, answers: answers}, nil
+		return batchReply{answers: answers}, nil
 	}
 	return batchReply{
-		outcome:   batchAnswered,
 		answers:   answers,
 		unmatched: decodedBatch.unmatched,
 		label:     label,
@@ -621,37 +613,19 @@ func redact(message string) string {
 func findAPIKeyParam(s string) (index, matchLen int) {
 	const keyName = "apikey"
 	for i := 0; i+len(keyName)+1 <= len(s); i++ {
-		if !equalFoldASCII(s[i:i+len(keyName)], keyName) {
+		// The first-letter test skips nearly every offset cheaply.
+		if s[i]|0x20 != 'a' || !strings.EqualFold(s[i:i+len(keyName)], keyName) {
 			continue
 		}
 		after := s[i+len(keyName):]
 		if after[0] == '=' {
 			return i, len(keyName) + 1
 		}
-		if len(after) >= 3 && equalFoldASCII(after[:3], "%3d") {
+		if len(after) >= 3 && strings.EqualFold(after[:3], "%3d") {
 			return i, len(keyName) + 3
 		}
 	}
 	return -1, 0
-}
-
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		ca, cb := a[i], b[i]
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
 }
 
 // quotaState tracks the Quota Pause window after MDBList reports a spent daily
@@ -765,9 +739,6 @@ func (q *quotaState) pauseForLimit(limit responseLimit) {
 // retryAfter reads Retry-After in either of its forms: delay seconds, which
 // MDBList documents, or an HTTP date.
 func retryAfter(header http.Header, now time.Time) (time.Time, bool) {
-	if header == nil {
-		return time.Time{}, false
-	}
 	value := strings.TrimSpace(header.Get("Retry-After"))
 	if value == "" {
 		return time.Time{}, false

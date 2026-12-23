@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"slices"
 	"strconv"
@@ -119,15 +120,13 @@ func normalizeNumericID(value string) string {
 // encodeBatchIDs formats canonical External IDs for MDBList's batch request
 // body: numeric IDs (TMDB and TVDB) as JSON numbers, everything else as strings.
 func encodeBatchIDs(r route, ids []string) []any {
-	encoded := make([]any, 0, len(ids))
-	for _, id := range ids {
-		if r.idProvider == "tmdb" || r.idProvider == "tvdb" {
-			if number, err := strconv.ParseUint(id, 10, 64); err == nil {
-				encoded = append(encoded, number)
-				continue
-			}
+	encoded := make([]any, len(ids))
+	for i, id := range ids {
+		if r.idProvider == "imdb" {
+			encoded[i] = id
+		} else {
+			encoded[i] = json.Number(id)
 		}
-		encoded = append(encoded, id)
 	}
 	return encoded
 }
@@ -266,16 +265,13 @@ func cleanLabels(values []string) []string {
 // Trakt's rating is omitted: Trakt has blocked MDBList's API access, so its
 // figure is stale or missing, and Silo keeps at most eight declared sources per
 // capability.
-type parsedRating struct {
-	score float64 // normalized 0-100
-	value float64 // positive native value, or 0 when absent
-}
-
 type ratingSpec struct {
 	key        string
 	aliases    []string
 	valueScale float64
-	applyFlat  func(ratings *Ratings, parsed parsedRating)
+	// applyFlat takes the normalized 0-100 score, and the positive native
+	// value or 0 when absent.
+	applyFlat func(ratings *Ratings, score, value float64)
 }
 
 var ratingSpecs = []ratingSpec{
@@ -283,34 +279,34 @@ var ratingSpecs = []ratingSpec{
 		key:        RatingSourceIMDB,
 		aliases:    []string{"imdb"},
 		valueScale: 10, // fixture: value 8.1 -> score 81
-		applyFlat: func(r *Ratings, p parsedRating) {
+		applyFlat: func(r *Ratings, score, value float64) {
 			// Value leads for the flat column because it keeps the decimal
 			// MDBList's integer score rounds away (e.g. value 8.1, score 81).
-			if p.value > 0 && p.value <= 10 {
-				r.IMDB = p.value
+			if value > 0 && value <= 10 {
+				r.IMDB = value
 				return
 			}
-			r.IMDB = p.score / 10
+			r.IMDB = score / 10
 		},
 	},
 	{
 		key:        RatingSourceTMDB,
 		aliases:    []string{"tmdb"},
 		valueScale: 1, // fixture: value 76 -> score 76 -> flat 7.6
-		applyFlat:  func(r *Ratings, p parsedRating) { r.TMDB = p.score / 10 },
+		applyFlat:  func(r *Ratings, score, _ float64) { r.TMDB = score / 10 },
 	},
 	{
 		key:        RatingSourceRTCritic,
 		aliases:    []string{"tomatoes"},
 		valueScale: 1, // fixture: value 97 -> score 97 -> flat 97
-		applyFlat:  func(r *Ratings, p parsedRating) { r.RTCritic = math.Round(p.score) },
+		applyFlat:  func(r *Ratings, score, _ float64) { r.RTCritic = math.Round(score) },
 	},
 	{
 		// MDBList spells the Rotten Tomatoes audience score three ways across
 		// endpoints; its native "value" scale is unobserved so score is required.
 		key:       RatingSourceRTAudience,
 		aliases:   []string{"audience", "popcorn", "tomatoesaudience"},
-		applyFlat: func(r *Ratings, p parsedRating) { r.RTAudience = math.Round(p.score) },
+		applyFlat: func(r *Ratings, score, _ float64) { r.RTAudience = math.Round(score) },
 	},
 	{
 		// MDBList changed Letterboxd's native "value" scale from 0-10 to 0-5
@@ -398,7 +394,7 @@ func extractRatings(response *mediaResponse) (Ratings, map[string]RatingSource) 
 		}
 		sources[spec.key] = RatingSource{Score: math.Round(score*10) / 10, Votes: votes}
 		if spec.applyFlat != nil {
-			spec.applyFlat(&ratings, parsedRating{score: score, value: value})
+			spec.applyFlat(&ratings, score, value)
 		}
 	}
 
