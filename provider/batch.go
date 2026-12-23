@@ -15,8 +15,8 @@ import (
 // many more. MDBList's POST /{media_provider}/{media_type}/ answers a list of
 // IDs in one request, so lookups for the same route that arrive within
 // defaultBatchWindow of each other are sent together. A lookup that finds no
-// partner goes out as the ordinary single-title GET, so an idle library pays
-// only the window's latency.
+// partner goes out as the ordinary single-title GET. An idle route uses the much
+// shorter idleBatchWindow, so a title refreshed on its own barely waits.
 //
 // MDBList's published schema allows 200 IDs per batch request, so the scheduler
 // starts at maxBatchSize. When MDBList refuses a batch, the scheduler retries it
@@ -26,6 +26,11 @@ import (
 const (
 	// defaultBatchWindow is how long the first lookup waits for company.
 	defaultBatchWindow = 250 * time.Millisecond
+	// idleBatchWindow replaces it on a route that has had no lookup for
+	// batchIdleAfter. A lookup there is most likely one title refreshed on its
+	// own; concurrent ones still arrive within milliseconds of each other.
+	idleBatchWindow = 25 * time.Millisecond
+	batchIdleAfter  = 5 * time.Second
 	// maxBatchSize is the most IDs sent in one batch request.
 	maxBatchSize = 200
 	// batchLimitTTL is how long a lowered limit holds. A transient refusal
@@ -91,6 +96,7 @@ type batchScheduler struct {
 
 	mu            sync.Mutex
 	queues        map[route]*batchQueue
+	lastLookup    map[route]time.Time
 	limits        map[route]learnedLimit
 	keyGeneration uint64
 }
@@ -100,6 +106,7 @@ func newBatchScheduler(fetchSingle singleFetchFunc, fetchBatch batchFetchFunc) *
 		fetchSingle: fetchSingle,
 		fetchBatch:  fetchBatch,
 		queues:      make(map[route]*batchQueue),
+		lastLookup:  make(map[route]time.Time),
 		limits:      make(map[route]learnedLimit),
 	}
 }
@@ -121,11 +128,19 @@ func (s *batchScheduler) enqueue(r route, externalID string) <-chan lookupResult
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now()
+	idle := now.Sub(s.lastLookup[r]) >= batchIdleAfter
+	s.lastLookup[r] = now
+
 	queue := s.queues[r]
 	if queue == nil {
+		window := defaultBatchWindow
+		if idle {
+			window = idleBatchWindow
+		}
 		queue = &batchQueue{waiters: make(map[string][]chan lookupResult)}
 		s.queues[r] = queue
-		queue.timer = time.AfterFunc(defaultBatchWindow, func() { s.flush(r, queue) })
+		queue.timer = time.AfterFunc(window, func() { s.flush(r, queue) })
 	}
 	if _, queued := queue.waiters[externalID]; !queued {
 		queue.ids = append(queue.ids, externalID)

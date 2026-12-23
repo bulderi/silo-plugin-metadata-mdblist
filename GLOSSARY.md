@@ -29,7 +29,7 @@ The minimum recommended viewer age for a title, attributed to either Common Sens
 _Avoid_: Age rating, content rating (which is the release certification such as PG or TV-MA)
 
 **Batch Window**:
-The short wait after the first queued **Lookup** for a route so concurrent **Lookup**s for the same **External ID** type and media type go out in one batch request.
+The short wait after the first queued **Lookup** for a route so concurrent **Lookup**s for the same **External ID** type and media type go out in one batch request; shorter on a route that has been idle.
 _Avoid_: Debounce timer, flush interval
 
 **Batch Limit**:

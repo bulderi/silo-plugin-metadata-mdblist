@@ -434,9 +434,9 @@ func TestRateLimiterPacesConcurrentRoutes(t *testing.T) {
 		if len(seen) != 4 {
 			t.Fatalf("made %d requests, want 4", len(seen))
 		}
-		// First three fire on the initial burst at +documentedBatchWindow; the
+		// First three fire on the initial burst at +documentedIdleWindow; the
 		// fourth waits ~333ms for the next token at 3 req/s.
-		fourthDelay := seen[3].at.Sub(start) - documentedBatchWindow
+		fourthDelay := seen[3].at.Sub(start) - documentedIdleWindow
 		if fourthDelay < 300*time.Millisecond {
 			t.Fatalf("fourth request waited %v past batch flush, want >= 300ms rate-limiter pacing", fourthDelay)
 		}

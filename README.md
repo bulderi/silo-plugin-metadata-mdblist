@@ -340,7 +340,8 @@ five-minute window.
 - **Batching.** Lookups for the same route (TMDB or IMDb for movies and shows,
   or TVDB for shows) that arrive within 250 ms go out as one request to
   MDBList's batch endpoint, up to 200 IDs. A lookup with no partner uses the
-  single-title request. If MDBList refuses a batch, the plugin retries it in
+  single-title request. On a route that has had no lookup for 5 seconds the wait
+  is 25 ms, so refreshing one title stays quick. If MDBList refuses a batch, the plugin retries it in
   halves and, when both halves go through, remembers the smaller limit for that
   route. Lookups prefer TMDB (whose integer IDs match the batch endpoint's
   schema), fall back to IMDb, and use TVDB only for shows that lack both.

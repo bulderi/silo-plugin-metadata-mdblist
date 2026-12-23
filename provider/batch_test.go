@@ -1518,10 +1518,40 @@ func TestHungRequestsTimeOut(t *testing.T) {
 						t.Errorf("%s error = %v, want ErrUnavailable", id, err)
 					}
 				}
-				if elapsed := time.Since(start) - documentedBatchWindow; elapsed != tt.want {
+				if elapsed := time.Since(start) - documentedIdleWindow; elapsed != tt.want {
 					t.Fatalf("lookup gave up after %v, want %v", elapsed, tt.want)
 				}
 			})
 		})
 	}
+}
+
+// TestIdleRouteWaitsBriefly checks the two batch windows: a title refreshed on
+// its own barely waits, while lookups that keep arriving get the full window,
+// so a library scan still shares its requests.
+func TestIdleRouteWaitsBriefly(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			return mockResponse{body: movieBody("tt0000001", 1, 8.1)}
+		})
+		client := transport.client("test-key")
+
+		for _, step := range []struct {
+			name  string
+			pause time.Duration
+			want  time.Duration
+		}{
+			{name: "first lookup", want: documentedIdleWindow},
+			{name: "lookup soon after", pause: 4 * time.Second, want: documentedBatchWindow},
+			{name: "lookup after an idle spell", pause: 5 * time.Second, want: documentedIdleWindow},
+		} {
+			time.Sleep(step.pause)
+			start := time.Now()
+			lookupAll(t, client, "imdb", "tt0000001")
+			if elapsed := time.Since(start); elapsed != step.want {
+				t.Errorf("%s waited %v, want %v", step.name, elapsed, step.want)
+			}
+		}
+	})
 }

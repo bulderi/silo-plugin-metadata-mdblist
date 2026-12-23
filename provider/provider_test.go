@@ -22,6 +22,7 @@ import (
 // drift in the implementation's internal constants breaks tests.
 const (
 	documentedBatchWindow   = 250 * time.Millisecond
+	documentedIdleWindow    = 25 * time.Millisecond // after 5 s without a lookup on the route
 	documentedBatchLimitTTL = 24 * time.Hour
 	documentedMaxCooldown   = 25 * time.Hour
 )
