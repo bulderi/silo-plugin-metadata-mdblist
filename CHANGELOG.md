@@ -9,6 +9,22 @@ version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
 
+## 1.4.0 — 2026-12-23
+
+Based on the official 0.5.2.
+
+- Batch requests now carry up to 200 titles, the most MDBList documents, up from
+  100. Silo's bulk enrichment uses half as many requests of the daily quota. If
+  MDBList refuses a batch, the plugin still splits it and remembers the smaller
+  size for a day.
+- A title refreshed on its own now waits 25 ms for other lookups instead of
+  250 ms. Lookups that keep arriving still get the full wait, so library scans
+  share requests as before.
+- Decoding a batch takes about half the time and memory, and unused checks and
+  conversions were removed.
+- The rating logos script (2.2.1) refreshes outdated rating settings while a
+  title page loads instead of after it.
+
 ## 1.3.1 — 2026-12-20
 
 Based on the official 0.5.2.
