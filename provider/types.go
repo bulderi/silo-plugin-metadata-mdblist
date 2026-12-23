@@ -1,17 +1,18 @@
 package provider
 
 import (
-	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"log"
+	"strings"
 )
 
 // controlEnvelope carries the fields that classify a response: whether MDBList
 // reported an error, explicitly answered unknown, or returned the wrong media
-// type. Decoding it strictly before mediaResponse ensures an earlier mistyped
-// data field can never mask a mistyped control field, and lets non-array batch
-// error responses be inspected without decoding title fields.
+// type. Decoding it strictly on its own ensures an earlier mistyped data field
+// can never mask a mistyped control field, and lets non-array batch error
+// responses be inspected without decoding title fields.
 type controlEnvelope struct {
 	// Type is "movie" or "show". It is checked against the route the lookup
 	// used so a mis-typed external ID cannot attach a show's ratings and
@@ -67,28 +68,27 @@ type mediaResponse struct {
 	Genres   labelList `json:"genres"`
 }
 
-// decodeMedia decodes one title. Control fields ("error", "response", "type")
-// and object syntax are decoded strictly first so a failure or mismatched
-// record is never masked by a mistyped data field earlier in the JSON. Data
-// fields of an unexpected type are left at their zero value instead of
-// discarding the title.
+// decodeMedia decodes one title. Data fields of an unexpected type are left at
+// their zero value instead of discarding the title. encoding/json reports only
+// the first mistyped field, so when there is one, the control fields ("error",
+// "response", "type") are decoded again on their own: a failure or mismatched
+// record must never be masked by a mistyped data field earlier in the JSON.
 func decodeMedia(data []byte, label string) (*mediaResponse, error) {
-	control, err := decodeControl(data)
-	if err != nil {
-		return nil, err
-	}
-
 	var decoded mediaResponse
-	err = json.Unmarshal(data, &decoded)
-	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &typeErr) && typeErr.Field != "" {
-		log.Printf("mdblist: %s: ignoring a mistyped field: %v", label, err)
-		decoded.controlEnvelope = control
+	err := json.Unmarshal(data, &decoded)
+	if err == nil {
 		return &decoded, nil
 	}
-	if err != nil {
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) || typeErr.Field == "" {
 		return nil, err
 	}
+	control, controlErr := decodeControl(data)
+	if controlErr != nil {
+		return nil, controlErr
+	}
+	log.Printf("mdblist: %s: ignoring a mistyped field: %v", label, err)
+	decoded.controlEnvelope = control
 	return &decoded, nil
 }
 
@@ -106,24 +106,15 @@ type mediaIDs struct {
 type flexibleID string
 
 func (id *flexibleID) UnmarshalJSON(data []byte) error {
-	data = bytes.TrimSpace(data)
-	if bytes.Equal(data, []byte("null")) {
-		*id = ""
-		return nil
+	text := string(data)
+	if strings.HasPrefix(text, `"`) {
+		if err := json.Unmarshal(data, &text); err != nil {
+			text = ""
+		}
 	}
-	var text string
-	if err := json.Unmarshal(data, &text); err == nil {
-		*id = flexibleID(normalizeNumericID(text))
-		return nil
-	}
-	var number json.Number
-	if err := json.Unmarshal(data, &number); err == nil {
-		*id = flexibleID(normalizeNumericID(number.String()))
-		return nil
-	}
-	// An unexpected shape here must not discard an otherwise good body:
-	// the ID is only used to correlate batch answers.
-	*id = ""
+	// Any other shape, null included, is not a number. It must not discard an
+	// otherwise good body: the ID is only used to correlate batch answers.
+	*id = flexibleID(normalizeNumericID(text))
 	return nil
 }
 
@@ -142,9 +133,12 @@ func (l *labelList) UnmarshalJSON(data []byte) error {
 
 	labels := make([]string, 0, len(raw))
 	for _, entry := range raw {
-		var text string
-		if err := json.Unmarshal(entry, &text); err == nil {
-			labels = append(labels, text)
+		// Check the shape first: a failed decode costs an allocated error.
+		if entry[0] == '"' {
+			var text string
+			if err := json.Unmarshal(entry, &text); err == nil {
+				labels = append(labels, text)
+			}
 			continue
 		}
 		var object struct {
@@ -152,11 +146,7 @@ func (l *labelList) UnmarshalJSON(data []byte) error {
 			Name  string `json:"name"`
 		}
 		if err := json.Unmarshal(entry, &object); err == nil {
-			if object.Title != "" {
-				labels = append(labels, object.Title)
-			} else {
-				labels = append(labels, object.Name)
-			}
+			labels = append(labels, cmp.Or(object.Title, object.Name))
 		}
 	}
 	*l = labels

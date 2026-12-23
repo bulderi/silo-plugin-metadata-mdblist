@@ -332,32 +332,45 @@ type batchPayload struct {
 }
 
 func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, label string) (batchPayload, error) {
-	var elements []json.RawMessage
-	if err := json.Unmarshal(body, &elements); err != nil {
-		// Not the documented array. MDBList reports some failures, the daily
-		// quota among them, as a 200 error object; decoding only the control
-		// fields ensures a mistyped sibling field cannot hide the error. Any
-		// other non-array 200 body (such as an HTML error page) is an outage,
-		// not a batch-size refusal, so splitting it would spend requests for
-		// nothing.
-		if control, ctrlErr := decodeControl(body); ctrlErr == nil && control.Error != "" {
-			return batchPayload{topLevelError: control.Error}, nil
-		}
-		return batchPayload{}, err
-	}
-
 	payload := batchPayload{
 		entries: make(map[string]batchEntry, len(wanted)),
 	}
-	for _, element := range elements {
-		if bytes.Equal(bytes.TrimSpace(element), []byte("null")) {
-			// A placeholder carries no ID to misplace; its title is unknown.
-			continue
+	var titles []*mediaResponse
+	if json.Unmarshal(body, &titles) != nil {
+		// Something in the body is not as documented. Decode it element by
+		// element, so one mistyped title costs only itself.
+		var elements []json.RawMessage
+		if err := json.Unmarshal(body, &elements); err != nil {
+			// Not the documented array. MDBList reports some failures, the daily
+			// quota among them, as a 200 error object; decoding only the control
+			// fields ensures a mistyped sibling field cannot hide the error. Any
+			// other non-array 200 body (such as an HTML error page) is an outage,
+			// not a batch-size refusal, so splitting it would spend requests for
+			// nothing.
+			if control, ctrlErr := decodeControl(body); ctrlErr == nil && control.Error != "" {
+				return batchPayload{topLevelError: control.Error}, nil
+			}
+			return batchPayload{}, err
 		}
-		decoded, err := decodeMedia(element, label)
-		if err != nil {
-			log.Printf("mdblist: decode element in %s: %v", label, err)
-			payload.unmatched++
+		titles = make([]*mediaResponse, len(elements))
+		for i, element := range elements {
+			if string(element) == "null" {
+				continue
+			}
+			decoded, err := decodeMedia(element, label)
+			if err != nil {
+				log.Printf("mdblist: decode element in %s: %v", label, err)
+				payload.unmatched++
+				continue
+			}
+			titles[i] = decoded
+		}
+	}
+
+	for _, decoded := range titles {
+		if decoded == nil {
+			// A null placeholder carries no ID to misplace; its title is
+			// unknown. An undecodable element is already counted.
 			continue
 		}
 		id := answeredID(r, decoded)
