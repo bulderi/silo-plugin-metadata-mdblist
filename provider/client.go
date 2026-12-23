@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/time/rate"
 )
@@ -399,7 +400,7 @@ func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, l
 // response. Any other message wraps other, which the caller picks by what the
 // request covered: one title or a whole batch.
 func (key clientKey) noteInBandError(message string, other error, limit *responseLimit) error {
-	message = redactWithKey(message, key.value)
+	message = upstreamText(message, key.value)
 	if strings.Contains(strings.ToLower(message), "limit") {
 		limit.observe(nil, message)
 		return ErrQuotaExhausted
@@ -465,7 +466,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		msg := redactWithKey(err.Error(), key.value)
+		msg := upstreamText(err.Error(), key.value)
 		log.Printf("mdblist: build request for %s: %s", label, msg)
 		return 0, nil, clientKey{}, fmt.Errorf("%w: build request: %s", ErrUnavailable, msg)
 	}
@@ -478,7 +479,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		// Network trouble or a timeout: MDBList is unreachable.
-		msg := redactWithKey(err.Error(), key.value)
+		msg := upstreamText(err.Error(), key.value)
 		log.Printf("mdblist: %s unreachable: %s", label, msg)
 		return 0, nil, clientKey{}, fmt.Errorf("%w: %s", ErrUnavailable, msg)
 	}
@@ -496,7 +497,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 
 	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		msg := redactWithKey(err.Error(), key.value)
+		msg := upstreamText(err.Error(), key.value)
 		log.Printf("mdblist: read %s: %s", label, msg)
 		return 0, nil, clientKey{}, fmt.Errorf("%w: %s", ErrUnavailable, msg)
 	}
@@ -509,7 +510,7 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 			_ = json.Unmarshal(body, &envelope)
 		}
 		var quotaLimit responseLimit
-		quotaLimit.observe(resp.Header, redactWithKey(envelope.Error, key.value))
+		quotaLimit.observe(resp.Header, upstreamText(envelope.Error, key.value))
 		key.quota.pauseForLimit(quotaLimit)
 		return resp.StatusCode, nil, clientKey{}, ErrQuotaExhausted
 	}
@@ -533,6 +534,18 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 		return errors.New("refusing redirect with userinfo")
 	}
 	return nil
+}
+
+// upstreamText prepares text that MDBList or the transport supplied for an
+// error or a log line: without the API key and on a single line. Silo reads the
+// plugin's log line by line, so a line break in an answer could forge an entry.
+func upstreamText(message, apiKey string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, redactWithKey(message, apiKey))
 }
 
 // redactWithKey scrubs raw, query-escaped, and path-escaped forms of apiKey
