@@ -142,3 +142,30 @@ func (a redirectAnswer) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp.Header.Set("Location", a.location)
 	return resp, err
 }
+
+// TestOverlongBatchAnswerIsRefusedCheaply sends arrays with far more elements
+// than any batch asks for. A few bytes per element must not turn into a decoded
+// title or a log line each.
+func TestOverlongBatchAnswerIsRefusedCheaply(t *testing.T) {
+	const elements = 100_000
+	wanted := map[string]struct{}{"1": {}, "2": {}}
+	for _, element := range []string{`{}`, `1`, `{"error":"x"}`} {
+		t.Run(element, func(t *testing.T) {
+			logs := captureLog(t)
+			body := []byte("[" + strings.Repeat(element+",", elements-1) + element + "]")
+			var err error
+			allocs := testing.AllocsPerRun(1, func() {
+				_, err = decodeBatchResponseBody(route{idProvider: "tmdb", mediaType: "movie"}, body, wanted, "test")
+			})
+			if err == nil {
+				t.Error("decodeBatchResponseBody() accepted the answer")
+			}
+			if allocs > elements/10 {
+				t.Errorf("decoding made %.0f allocations for %d elements", allocs, elements)
+			}
+			if lines := bytes.Count(logs.Bytes(), []byte("\n")); lines > 1 {
+				t.Errorf("decoding logged %d lines", lines)
+			}
+		})
+	}
+}

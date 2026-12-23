@@ -325,15 +325,23 @@ type batchPayload struct {
 	unmatched            int
 }
 
+// maxBatchAnswers is the most elements read from one batch answer. MDBList sends
+// one per requested ID; the margin allows for repeated titles.
+const maxBatchAnswers = 2 * maxBatchSize
+
+var errTooManyAnswers = fmt.Errorf("answer has more than %d elements", maxBatchAnswers)
+
 func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, label string) (batchPayload, error) {
 	payload := batchPayload{
 		entries: make(map[string]batchEntry, len(wanted)),
 	}
-	var titles []*mediaResponse
+	// Decoding into arrays skips surplus elements without storing them, so a body
+	// of millions of tiny elements cannot take up many times its own size.
+	var titles [maxBatchAnswers + 1]*mediaResponse
 	if json.Unmarshal(body, &titles) != nil {
 		// Something in the body is not as documented. Decode it element by
 		// element, so one mistyped title costs only itself.
-		var elements []json.RawMessage
+		var elements [maxBatchAnswers + 1]json.RawMessage
 		if err := json.Unmarshal(body, &elements); err != nil {
 			// Not the documented array. MDBList reports some failures, the daily
 			// quota among them, as a 200 error object; decoding only the control
@@ -346,9 +354,12 @@ func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, l
 			}
 			return batchPayload{}, err
 		}
-		titles = make([]*mediaResponse, len(elements))
-		for i, element := range elements {
-			if string(element) == "null" {
+		if elements[maxBatchAnswers] != nil {
+			return batchPayload{}, errTooManyAnswers
+		}
+		clear(titles[:])
+		for i, element := range &elements {
+			if element == nil || string(element) == "null" {
 				continue
 			}
 			decoded, err := decodeMedia(element, label)
@@ -361,7 +372,11 @@ func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, l
 		}
 	}
 
-	for _, decoded := range titles {
+	if titles[maxBatchAnswers] != nil {
+		return batchPayload{}, errTooManyAnswers
+	}
+
+	for _, decoded := range &titles {
 		if decoded == nil {
 			// A null placeholder carries no ID to misplace; its title is
 			// unknown. An undecodable element is already counted.
