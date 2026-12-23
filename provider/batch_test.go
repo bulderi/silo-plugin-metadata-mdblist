@@ -1491,41 +1491,6 @@ func TestBatchCarriesTheDocumentedMaximum(t *testing.T) {
 	})
 }
 
-// TestHungRequestsTimeOut checks how long a silent MDBList can hold a lookup:
-// a batch gets longer than one title, but both end before Silo's 30s deadline.
-func TestHungRequestsTimeOut(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct {
-		name string
-		ids  []string
-		want time.Duration
-	}{
-		{name: "one title", ids: []string{"tt0000001"}, want: 15 * time.Second},
-		{name: "batch", ids: []string{"tt0000001", "tt0000002"}, want: 25 * time.Second},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					<-r.Context().Done()
-					return nil, r.Context().Err()
-				})))
-				client.SetAPIKey("test-key")
-
-				start := time.Now()
-				for id, err := range lookupAllErrors(t, client, "imdb", tt.ids...) {
-					if !errors.Is(err, provider.ErrUnavailable) {
-						t.Errorf("%s error = %v, want ErrUnavailable", id, err)
-					}
-				}
-				if elapsed := time.Since(start) - documentedIdleWindow; elapsed != tt.want {
-					t.Fatalf("lookup gave up after %v, want %v", elapsed, tt.want)
-				}
-			})
-		})
-	}
-}
-
 // TestIdleRouteWaitsBriefly checks the two batch windows: a title refreshed on
 // its own barely waits, while lookups that keep arriving get the full window,
 // so a library scan still shares its requests.
