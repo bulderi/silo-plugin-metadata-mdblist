@@ -64,11 +64,7 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		return &pluginv1.GetMetadataResponse{}, nil
 	}
 
-	item, err := metadataItemFromResult(result, req.GetItemType())
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "encode metadata item: %v", err)
-	}
-	return &pluginv1.GetMetadataResponse{Item: item}, nil
+	return &pluginv1.GetMetadataResponse{Item: metadataItemFromResult(result, req.GetItemType())}, nil
 }
 
 // lookupStatus maps a lookup failure to the gRPC status Silo reads it by. The
@@ -149,11 +145,11 @@ func newClient() *provider.Client {
 // manifest.json's global_config_schema.
 func apiKeyFromConfig(entries []*pluginv1.ConfigEntry) string {
 	for _, entry := range entries {
-		if entry == nil || entry.GetKey() != "account" || entry.GetValue() == nil {
+		if entry.GetKey() != "account" {
 			continue
 		}
-		if raw, ok := entry.GetValue().AsMap()["api_key"].(string); ok {
-			return strings.TrimSpace(raw)
+		if raw, ok := entry.GetValue().GetFields()["api_key"].GetKind().(*structpb.Value_StringValue); ok {
+			return strings.TrimSpace(raw.StringValue)
 		}
 	}
 	return ""
@@ -163,20 +159,12 @@ func apiKeyFromConfig(entries []*pluginv1.ConfigEntry) string {
 // provider never identifies an item, and anything it put there would be merged
 // into the item's durable identity set host side. Every other field is merged
 // fill-empty, so it only lands where the primary provider left a blank.
-func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1.MetadataItem, error) {
-	ratings, err := ratingsStruct(result.Ratings, result.RatingSources)
-	if err != nil {
-		return nil, err
-	}
-	extra, err := metadataStruct(result)
-	if err != nil {
-		return nil, err
-	}
+func metadataItemFromResult(result *provider.Result, itemType string) *pluginv1.MetadataItem {
 	return &pluginv1.MetadataItem{
 		ItemType:         itemType,
 		ContentRating:    result.ContentRating,
-		Ratings:          ratings,
-		Metadata:         extra,
+		Ratings:          ratingsStruct(result.Ratings, result.RatingSources),
+		Metadata:         metadataStruct(result),
 		Year:             positiveInt32(result.Year),
 		ReleaseDate:      result.ReleaseDate,
 		FirstAirDate:     result.FirstAirDate,
@@ -184,7 +172,7 @@ func metadataItemFromResult(result *provider.Result, itemType string) (*pluginv1
 		OriginalLanguage: result.OriginalLanguage,
 		Genres:           result.Genres,
 		Status:           result.ShowStatus,
-	}, nil
+	}
 }
 
 func positiveInt32(value int) int32 {
@@ -200,13 +188,14 @@ func positiveInt32(value int) int32 {
 // The Common Sense age advisory rides under "advisory_age" and
 // "advisory_source"; typed proto fields remain a later additive option. The
 // host also reads "keywords" from here, which this plugin never sends.
-func metadataStruct(result *provider.Result) (*structpb.Struct, error) {
-	values := make(map[string]any, 2)
-	if result.AdvisoryAge > 0 {
-		values["advisory_age"] = result.AdvisoryAge
-		values["advisory_source"] = result.AdvisorySource
+func metadataStruct(result *provider.Result) *structpb.Struct {
+	if result.AdvisoryAge <= 0 {
+		return nil
 	}
-	return structFromMap(values)
+	return &structpb.Struct{Fields: map[string]*structpb.Value{
+		"advisory_age":    structpb.NewNumberValue(float64(result.AdvisoryAge)),
+		"advisory_source": structpb.NewStringValue(result.AdvisorySource),
+	}}
 }
 
 // ratingsStruct emits the four keys the host stores in typed columns, plus a
@@ -221,54 +210,41 @@ func metadataStruct(result *provider.Result) (*structpb.Struct, error) {
 // rating_sources. Hosts that predate per-source storage read only
 // number-valued keys and skip "sources", so it is safe to send to every host
 // version.
-func ratingsStruct(ratings provider.Ratings, sources map[string]provider.RatingSource) (*structpb.Struct, error) {
-	values := make(map[string]any, 5)
-	if ratings.IMDB > 0 {
-		values[provider.RatingSourceIMDB] = ratings.IMDB
-	}
-	if ratings.TMDB > 0 {
-		values[provider.RatingSourceTMDB] = ratings.TMDB
-	}
-	if ratings.RTCritic > 0 {
-		values[provider.RatingSourceRTCritic] = ratings.RTCritic
-	}
-	if ratings.RTAudience > 0 {
-		values[provider.RatingSourceRTAudience] = ratings.RTAudience
-	}
+func ratingsStruct(ratings provider.Ratings, sources map[string]provider.RatingSource) *structpb.Struct {
+	fields := make(map[string]*structpb.Value, 5)
+	setPositive(fields, provider.RatingSourceIMDB, ratings.IMDB)
+	setPositive(fields, provider.RatingSourceTMDB, ratings.TMDB)
+	setPositive(fields, provider.RatingSourceRTCritic, ratings.RTCritic)
+	setPositive(fields, provider.RatingSourceRTAudience, ratings.RTAudience)
 	if len(sources) > 0 {
-		perSource := make(map[string]any, len(sources))
+		perSource := make(map[string]*structpb.Value, len(sources))
 		for name, source := range sources {
-			entry := map[string]any{"score": source.Score}
-			if source.Votes > 0 {
-				entry["votes"] = float64(source.Votes)
-			}
-			perSource[name] = entry
+			entry := map[string]*structpb.Value{"score": structpb.NewNumberValue(source.Score)}
+			setPositive(entry, "votes", float64(source.Votes))
+			perSource[name] = structpb.NewStructValue(&structpb.Struct{Fields: entry})
 		}
-		values["sources"] = perSource
+		fields["sources"] = structpb.NewStructValue(&structpb.Struct{Fields: perSource})
 	}
-	return structFromMap(values)
+	if len(fields) == 0 {
+		return nil
+	}
+	return &structpb.Struct{Fields: fields}
+}
+
+func setPositive(fields map[string]*structpb.Value, key string, value float64) {
+	if value > 0 {
+		fields[key] = structpb.NewNumberValue(value)
+	}
 }
 
 // stringMapFromStruct extracts string-valued external IDs from the wire Struct.
 // Key normalization lives in provider.Client.GetMetadata.
 func stringMapFromStruct(value *structpb.Struct) map[string]string {
-	result := make(map[string]string)
-	if value == nil {
-		return result
-	}
-	for key, raw := range value.AsMap() {
-		text, ok := raw.(string)
-		if !ok || text == "" {
-			continue
+	result := make(map[string]string, len(value.GetFields()))
+	for key, raw := range value.GetFields() {
+		if text := raw.GetStringValue(); text != "" {
+			result[key] = text
 		}
-		result[key] = text
 	}
 	return result
-}
-
-func structFromMap(value map[string]any) (*structpb.Struct, error) {
-	if len(value) == 0 {
-		return nil, nil
-	}
-	return structpb.NewStruct(value)
 }

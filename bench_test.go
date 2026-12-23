@@ -24,8 +24,8 @@ func BenchmarkEncodeItem(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := metadataItemFromResult(result, "movie"); err != nil {
-			b.Fatal(err)
+		if metadataItemFromResult(result, "movie").GetRatings() == nil {
+			b.Fatal("ratings lost")
 		}
 	}
 }
