@@ -1465,3 +1465,63 @@ func testRemainingChunks(t *testing.T, status int, wantErr error) {
 		}
 	})
 }
+
+// TestBatchCarriesTheDocumentedMaximum checks that a bulk enrichment page of
+// 200 titles, the most MDBList's schema allows, costs one request.
+func TestBatchCarriesTheDocumentedMaximum(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			return mockResponse{body: batchMovieBodies(req.ids)}
+		})
+		ids := make([]string, 200)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("tt%07d", i+1)
+		}
+
+		start := time.Now()
+		lookupAll(t, transport.client("test-key"), "imdb", ids...)
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("full batch waited %v, want an immediate flush", elapsed)
+		}
+		seen := transport.seen()
+		if len(seen) != 1 || len(seen[0].ids) != len(ids) {
+			t.Fatalf("made %d requests, want one with %d IDs", len(seen), len(ids))
+		}
+	})
+}
+
+// TestHungRequestsTimeOut checks how long a silent MDBList can hold a lookup:
+// a batch gets longer than one title, but both end before Silo's 30s deadline.
+func TestHungRequestsTimeOut(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		ids  []string
+		want time.Duration
+	}{
+		{name: "one title", ids: []string{"tt0000001"}, want: 15 * time.Second},
+		{name: "batch", ids: []string{"tt0000001", "tt0000002"}, want: 25 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				client := provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				})))
+				client.SetAPIKey("test-key")
+
+				start := time.Now()
+				for id, err := range lookupAllErrors(t, client, "imdb", tt.ids...) {
+					if !errors.Is(err, provider.ErrUnavailable) {
+						t.Errorf("%s error = %v, want ErrUnavailable", id, err)
+					}
+				}
+				if elapsed := time.Since(start) - documentedBatchWindow; elapsed != tt.want {
+					t.Fatalf("lookup gave up after %v, want %v", elapsed, tt.want)
+				}
+			})
+		})
+	}
+}

@@ -120,7 +120,7 @@ plugin.
   field. Keywords and countries are never sent, because Silo adds list fields
   from every provider together instead of filling a blank.
 - **The free tier goes a long way.** MDBList allows 1000 requests a day for
-  free. Lookups that arrive together go out as one request for up to 100
+  free. Lookups that arrive together go out as one request for up to 200
   titles.
 - **A spent quota pauses the plugin, not Silo.** It stops asking MDBList until
   the quota resets (00:00 UTC for the daily quota), and Silo looks those titles
@@ -262,7 +262,7 @@ Clearing `Accept-Encoding` only on HTML routes lets `sub_filter` match
 
 - **Plugin ID:** `bulderi.mdblist-plus`
 - **Capability:** `metadata_provider.v1`, id `mdblist`, with
-  `lookup_provider_ids: ["imdb", "tmdb", "tvdb"]` and `bulk_lookup_limit: 100`
+  `lookup_provider_ids: ["imdb", "tmdb", "tvdb"]` and `bulk_lookup_limit: 200`
 - Builds against `silo-plugin-sdk` (pinned in `go.mod`) and starts through
   `runtime.ServeManifestWithOptions`, which validates the manifest, stamps the
   version and the binary's checksum, and answers `plugin manifest`.
@@ -339,7 +339,7 @@ five-minute window.
 
 - **Batching.** Lookups for the same route (TMDB or IMDb for movies and shows,
   or TVDB for shows) that arrive within 250 ms go out as one request to
-  MDBList's batch endpoint, up to 100 IDs. A lookup with no partner uses the
+  MDBList's batch endpoint, up to 200 IDs. A lookup with no partner uses the
   single-title request. If MDBList refuses a batch, the plugin retries it in
   halves and, when both halves go through, remembers the smaller limit for that
   route. Lookups prefer TMDB (whose integer IDs match the batch endpoint's

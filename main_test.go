@@ -788,7 +788,7 @@ func TestManifestContract(t *testing.T) {
 	}
 	// Silo's bulk enrichment pass keeps this many lookups in flight, so the
 	// client can fill its largest batch (provider.maxBatchSize).
-	if got, want := capabilityMetadata["bulk_lookup_limit"], float64(100); got != want {
+	if got, want := capabilityMetadata["bulk_lookup_limit"], float64(200); got != want {
 		t.Fatalf("bulk_lookup_limit = %v, want %v", got, want)
 	}
 	// required_external_ids means "all of these" to the markers capability;

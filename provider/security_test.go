@@ -525,7 +525,7 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 
 	const (
 		maxSingleBodyBytes  = 1 << 20
-		maxBatchBodyBytes   = 8 << 20
+		maxBatchBodyBytes   = 16 << 20
 		maxDiscardBodyBytes = 4 << 10
 	)
 
@@ -566,7 +566,7 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 		})
 	})
 
-	t.Run("batch response exceeding 8 MiB is rejected without draining stream", func(t *testing.T) {
+	t.Run("batch response exceeding 16 MiB is rejected without draining stream", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			prefix := "[" + movieBody("tt0000001", 1, 8.1) + "," + movieBody("tt0000002", 2, 8.2) + "]"

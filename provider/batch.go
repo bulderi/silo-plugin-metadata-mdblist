@@ -18,18 +18,16 @@ import (
 // partner goes out as the ordinary single-title GET, so an idle library pays
 // only the window's latency.
 //
-// Nothing in MDBList's published schema states the batch endpoint's ID limit.
-// Its ratings batch allows 10 IDs per request for regular accounts and 100 for
-// supporters, so the scheduler starts at maxBatchSize. When MDBList refuses a
-// batch, the scheduler retries it in halves; if both halves go through without
-// error, the refusal was about size and the route keeps the smaller limit for
-// batchLimitTTL.
+// MDBList's published schema allows 200 IDs per batch request, so the scheduler
+// starts at maxBatchSize. When MDBList refuses a batch, the scheduler retries it
+// in halves; if both halves go through without error, the refusal was about size
+// and the route keeps the smaller limit for batchLimitTTL.
 
 const (
 	// defaultBatchWindow is how long the first lookup waits for company.
 	defaultBatchWindow = 250 * time.Millisecond
 	// maxBatchSize is the most IDs sent in one batch request.
-	maxBatchSize = 100
+	maxBatchSize = 200
 	// batchLimitTTL is how long a lowered limit holds. A transient refusal
 	// can lower it to one, which would otherwise turn batching off, and
 	// multiply the requests a library costs, until the plugin restarts.

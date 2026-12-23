@@ -30,10 +30,11 @@ const (
 const defaultUserAgent = "silo-plugin-metadata-mdblist"
 
 const (
-	defaultTimeout  = 15 * time.Second
-	maxResponseBody = 1 << 20 // 1 MB for one title
-	maxBatchBody    = 8 << 20 // 8 MB for up to maxBatchSize titles
-	maxDiscardBody  = 4 << 10 // 4 KB drain cap for status-only responses
+	defaultTimeout  = 15 * time.Second // one title's request
+	batchTimeout    = 25 * time.Second // a batch request, within requestBudget
+	maxResponseBody = 1 << 20          // 1 MB for one title
+	maxBatchBody    = 16 << 20         // 16 MB for up to maxBatchSize titles
+	maxDiscardBody  = 4 << 10          // 4 KB drain cap for status-only responses
 
 	// requestBudget bounds one queued lookup from flush to answer, including
 	// the limiter wait. It matches the host's 30s GetMetadata deadline.
@@ -99,10 +100,7 @@ type clientKey struct {
 // NewClient builds a client with no API key; Configure supplies one later.
 func NewClient(opts ...Option) *Client {
 	c := &Client{
-		httpClient: &http.Client{
-			Timeout:       defaultTimeout,
-			CheckRedirect: checkRedirect,
-		},
+		httpClient: &http.Client{CheckRedirect: checkRedirect},
 		// MDBList allows 1000 reads per fixed five-minute window on every
 		// tier, on top of the daily quota: 3.33 a second. Three a second with
 		// a burst of three stays under it however the window boundaries fall.
@@ -467,10 +465,14 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 
 	endpoint := defaultBaseURL + path + "?apikey=" + url.QueryEscape(key.value)
 
+	timeout := defaultTimeout
 	var reader io.Reader
 	if payload != nil {
+		timeout = batchTimeout
 		reader = bytes.NewReader(payload)
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		msg := redactWithKey(err.Error(), key.value)
