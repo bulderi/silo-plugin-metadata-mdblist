@@ -24,6 +24,9 @@ placeholder.
 - **Network access.** The plugin talks only to `api.mdblist.com`.
 - **Stored data.** The plugin keeps no state of its own. It holds the API key,
   the quota pause, and the learned batch limits in memory only.
+- **Untrusted answers.** The plugin treats what MDBList sends as untrusted. It
+  limits the size of an answer and the text it copies into errors and log lines,
+  keeps that text on one line, and drops values Silo's database cannot store.
 
 A problem in any of these, such as the API key reaching a log line or a request
 going to another host, is a security issue.
