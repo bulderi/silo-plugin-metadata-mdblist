@@ -141,6 +141,14 @@ beyond the server's three-rating limit. Wordmarks match TMDB's height
 taller (`0.875rem` and `0.6875rem`) so every logo feels balanced and scales
 with Silo's text-size settings.
 
+On the title page of a movie or series in your library, the ratings form a
+**Reception** block: a heading, scores with their scale (`7.2/10`), and the
+number of votes behind each score, or of reviews for Tomatometer, Metacritic
+critics and Roger Ebert. The counts come from the title's `rating_sources`; a
+source that reports none shows only its score. A source the script has no logo
+for, such as TheTVDB, shows no scale. Episodes keep Silo's own rating line. The
+block's own words are English whatever language Silo shows.
+
 | Mark | Logo |
 | --- | --- |
 | IMDb | IMDb's primary logo |

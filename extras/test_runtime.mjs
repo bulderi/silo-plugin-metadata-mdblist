@@ -76,6 +76,11 @@ function createDom({
       this.parentElement = null;
       this.classList = new ClassList(this);
     }
+    get isConnected() {
+      let cur = this;
+      while (cur.parentElement) cur = cur.parentElement;
+      return cur === documentElement;
+    }
     get id() {
       return this._attrs.get("id") || "";
     }
@@ -1486,4 +1491,143 @@ test("deep-link non-JSON capabilities response cancels its body without parsing 
   const fallbackItemRes = await itemReq;
   assert.equal(fallbackItemRes, originals.get("/api/v2/catalog/items/concurrent-reject"));
   assert.equal((await fallbackItemRes.json()).ratings.length, 3);
+});
+
+/** Mounts a title page's rating row the way Silo's DetailHero and ScoreRow nest it. */
+function mountScoreRow(dom, ratings, { factsClass = "detail-hero-facts" } = {}) {
+  const div = (cls) => {
+    const el = dom.document.createElement("div");
+    el.setAttribute("class", cls);
+    return el;
+  };
+  const facts = div(factsClass);
+  const block = div("mb-4");
+  const row = div("text-primary flex flex-wrap");
+  const entries = ratings.map(({ name, display }) => {
+    const entry = dom.makeRatingEntry(name, display, { isTmdb: name === "TMDB" });
+    const item = dom.document.createElement("span");
+    item.setAttribute("class", "inline-flex items-center gap-1.5");
+    item.appendChild(entry.wrapper);
+    row.appendChild(item);
+    return { ...entry, item };
+  });
+  block.appendChild(row);
+  facts.appendChild(block);
+  dom.body.appendChild(facts);
+  return { facts, block, row, entries, votes: () => entries.map((e) => e.wrapper.getAttribute("data-srl-votes")) };
+}
+
+function titleFetch(titles) {
+  return async (url) => {
+    const { pathname } = new URL(url, "https://silo.example.com");
+    const id = decodeURIComponent(pathname.split("/").pop());
+    return Response.json(titles[id] ?? { state: "available", sources: [] });
+  };
+}
+
+const rating = (source, name, display) => ({ source, name, display, score: 70 });
+
+test("titles the rating row Reception and shows each score's own vote count", async () => {
+  const titles = {
+    "movie-1": {
+      type: "movie",
+      ratings: [rating("imdb", "IMDb", "7.7"), rating("tmdb", "TMDB", "7.9"), rating("rt_critic", "RT", "81%")],
+      rating_sources: [
+        { source: "imdb", score: 77, votes: 978949 },
+        { source: "tmdb", score: 79, votes: 1 },
+        { source: "rt_critic", score: 81, votes: 196 },
+      ],
+    },
+    // The same IMDb score as movie-1, and no count for TMDB.
+    "movie-2": {
+      type: "movie",
+      ratings: [rating("imdb", "IMDb", "7.7"), rating("tmdb", "TMDB", "7.9"), rating("rt_critic", "RT", "81%")],
+      rating_sources: [{ source: "imdb", score: 77, votes: 12 }, { source: "tmdb", score: 79 }],
+    },
+  };
+  const dom = createDom({ href: "https://silo.example.com/item/movie-1?libraryId=1", fetchImpl: titleFetch(titles) });
+  dom.runScript();
+  await dom.window.fetch("/api/v2/catalog/items/movie-1?library_id=1");
+  const page = mountScoreRow(dom, titles["movie-1"].ratings);
+
+  assert.equal(page.block.getAttribute("data-srl-reception"), "Reception");
+  assert.deepEqual(page.entries.map((e) => e.wrapper.getAttribute("data-srl-entry")), ["imdb", "tmdb", "rt_critic"]);
+  assert.deepEqual(page.votes(), ["978.9K votes", "1 vote", "196 reviews"]);
+  assert.equal(page.entries[0].wrapper.textContent, "IMDb 7.7");
+
+  // React can keep the row's nodes when the next title has the same scores.
+  dom.location.href = "https://silo.example.com/item/movie-2";
+  await dom.window.fetch("/api/v2/catalog/items/movie-2");
+  dom.body.appendChild(dom.document.createElement("div"));
+  assert.deepEqual(page.votes(), ["12 votes", null, null]);
+
+  // A count never stands beside a score it does not belong to.
+  page.entries[0].scoreEl.childNodes[0].data = "5.0";
+  assert.deepEqual(page.votes(), [null, null, null]);
+});
+
+test("keeps a series' votes on its season addresses", async () => {
+  const titles = {
+    "series-1": { type: "series", ratings: [rating("imdb", "IMDb", "6.8")], rating_sources: [{ source: "imdb", score: 68, votes: 435 }] },
+    "season-1": { type: "season", series_id: "series-1", ratings: [] },
+  };
+  const dom = createDom({ href: "https://silo.example.com/item/series-1", fetchImpl: titleFetch(titles) });
+  dom.runScript();
+  await dom.window.fetch("/api/v2/catalog/items/series-1");
+  const page = mountScoreRow(dom, titles["series-1"].ratings);
+  assert.deepEqual(page.votes(), ["435 votes"]);
+
+  // Silo opens a season it already knows without loading it.
+  dom.location.href = "https://silo.example.com/item/season-1";
+  dom.body.appendChild(dom.document.createElement("div"));
+  assert.deepEqual(page.votes(), ["435 votes"]);
+
+  // A reload on the season's address loads the season, then its series.
+  await dom.window.fetch("/api/v2/catalog/items/season-1");
+  const reloaded = mountScoreRow(dom, titles["series-1"].ratings);
+  assert.deepEqual(reloaded.votes(), ["435 votes"]);
+});
+
+test("shows new counts after a refetch that leaves the scores alone", async () => {
+  const titles = {
+    "movie-1": { type: "movie", ratings: [rating("imdb", "IMDb", "7.7")], rating_sources: [{ source: "imdb", score: 77 }] },
+  };
+  const dom = createDom({ href: "https://silo.example.com/item/movie-1", fetchImpl: titleFetch(titles) });
+  dom.runScript();
+  await dom.window.fetch("/api/v2/catalog/items/movie-1");
+  const page = mountScoreRow(dom, titles["movie-1"].ratings);
+  assert.deepEqual(page.votes(), [null]);
+
+  titles["movie-1"].rating_sources[0].votes = 120;
+  await dom.window.fetch("/api/v2/catalog/items/movie-1");
+  assert.deepEqual(page.votes(), ["120 votes"]);
+});
+
+test("takes the heading away with the ratings", async () => {
+  const titles = { "movie-1": { type: "movie", ratings: [rating("imdb", "IMDb", "7.7")] } };
+  const dom = createDom({ href: "https://silo.example.com/item/movie-1", fetchImpl: titleFetch(titles) });
+  dom.runScript();
+  await dom.window.fetch("/api/v2/catalog/items/movie-1");
+  const page = mountScoreRow(dom, titles["movie-1"].ratings);
+  assert.equal(page.block.getAttribute("data-srl-reception"), "Reception");
+
+  page.block.removeChild(page.row);
+  assert.equal(page.block.getAttribute("data-srl-reception"), null);
+});
+
+test("leaves rating rows alone on every page but a library movie's or series'", async () => {
+  const ratings = [rating("imdb", "IMDb", "7.7")];
+  const titles = { "movie-1": { type: "movie", ratings }, "episode-1": { type: "episode", ratings } };
+  for (const [path, factsClass] of [
+    ["/item/movie-1", "home-hero"],
+    ["/item/episode-1", "detail-hero-facts"],
+    ["/title/movie/603", "detail-hero-facts"],
+  ]) {
+    const dom = createDom({ href: `https://silo.example.com${path}`, fetchImpl: titleFetch(titles) });
+    dom.runScript();
+    for (const id of Object.keys(titles)) await dom.window.fetch(`/api/v2/catalog/items/${id}`);
+    const page = mountScoreRow(dom, ratings, { factsClass });
+    assert.equal(page.block.getAttribute("data-srl-reception"), null, path);
+    assert.equal(page.entries[0].wrapper.getAttribute("data-srl-entry"), null, path);
+  }
 });

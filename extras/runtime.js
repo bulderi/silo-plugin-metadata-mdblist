@@ -11,6 +11,19 @@
 
   const RATING_SOURCES = Object.assign(Object.create(null), __RATING_SOURCES_JSON__);
 
+  // The titles loaded on this page, for the Reception block:
+  // item ID -> { type, votes: { mark name -> { display, votes } }, sameAs: item ID }.
+  const loadedTitles = new Map();
+  let onTitleLoaded = () => {};
+
+  function decodeSegment(segment) {
+    try {
+      return decodeURIComponent(segment);
+    } catch (_) {
+      return segment;
+    }
+  }
+
   function installRatingExpander(catalog) {
     const CAPABILITIES_PATH = "/api/v2/capabilities/ratings";
     const ITEM_DETAIL_RE = /^\/api\/v2\/catalog\/items\/[^/]+$/;
@@ -390,7 +403,28 @@
 
     const capabilities = createCapabilitiesCache();
 
-    async function expandItemDetailResponse(reqPromise, reqOpts, origin) {
+    function rememberTitle(itemId, item, ratings) {
+      if (!item || typeof item !== "object" || !Array.isArray(ratings)) return;
+      const votesBySource = Object.create(null);
+      const sources = Array.isArray(item.rating_sources) ? item.rating_sources : [];
+      for (let i = 0; i < sources.length; i++) {
+        const sourceId = entrySourceId(sources[i]);
+        if (sourceId && Number.isSafeInteger(sources[i].votes) && sources[i].votes > 0) {
+          votesBySource[sourceId] = sources[i].votes;
+        }
+      }
+      const votes = Object.create(null);
+      for (let i = 0; i < ratings.length; i++) {
+        const count = votesBySource[entrySourceId(ratings[i])];
+        if (count) votes[ratings[i].name] = { display: ratings[i].display, votes: count };
+      }
+      // A season's page shows its series' ratings.
+      const sameAs = item.type === "season" && typeof item.series_id === "string" ? item.series_id : "";
+      loadedTitles.set(itemId, { type: item.type, votes, sameAs });
+      onTitleLoaded();
+    }
+
+    async function expandItemDetailResponse(reqPromise, reqOpts, origin, itemId) {
       const response = await reqPromise;
       try {
         if (!isLikelyJsonResponse(response, true)) {
@@ -398,10 +432,12 @@
         }
         const item = await response.clone().json();
         if (!canExpandItem(item)) {
+          rememberTitle(itemId, item, item && item.ratings);
           return response;
         }
         const enabledSources = await capabilities.ensure(reqOpts, origin);
         const expanded = buildExpandedRatings(item, enabledSources);
+        rememberTitle(itemId, item, expanded || item.ratings);
         if (!expanded) {
           return response;
         }
@@ -437,7 +473,12 @@
       }
       if (ITEM_DETAIL_RE.test(url.pathname)) {
         try {
-          return { kind: "item-detail", origin, reqOpts: snapshotRequestOptions(input, init) };
+          return {
+            kind: "item-detail",
+            origin,
+            itemId: decodeSegment(url.pathname.split("/").pop()),
+            reqOpts: snapshotRequestOptions(input, init),
+          };
         } catch (_) {
           return null;
         }
@@ -465,7 +506,12 @@
           return capabilities.observe(reqPromise);
         }
         capabilities.refreshExpired(action.reqOpts, action.origin);
-        return expandItemDetailResponse(reqPromise, action.reqOpts, action.origin);
+        return expandItemDetailResponse(
+          reqPromise,
+          action.reqOpts,
+          action.origin,
+          action.itemId,
+        );
       };
     } catch (_) {
       // Fail open if window.fetch is non-writable.
@@ -474,9 +520,14 @@
 
   function installLogoObserver(catalog) {
     const marksByName = Object.create(null);
+    const sourcesByName = Object.create(null);
+    // Rating row -> the block around it that carries the heading.
+    const receptionRows = new Map();
+    const votesShownFor = new WeakMap();
     const sourceIds = Object.keys(catalog);
     for (let i = 0; i < sourceIds.length; i++) {
       const id = sourceIds[i];
+      sourcesByName[catalog[id].name] = id;
       if (catalog[id].logo && catalog[id].name) {
         marksByName[catalog[id].name] = id;
       }
@@ -574,6 +625,110 @@
       setAttr(el, "data-srl-tier", tier);
     }
 
+    // The entries of a title page's rating row, or null when el is not one.
+    function receptionEntries(el) {
+      const facts = el.parentElement && el.parentElement.parentElement;
+      if (!facts || !facts.classList || !facts.classList.contains("detail-hero-facts")) return null;
+      const entries = [];
+      for (let i = 0; i < el.children.length; i++) {
+        const item = el.children[i];
+        if (!isSpanElement(item) || item.children.length !== 1) return null;
+        const entry = item.children[0];
+        if (!isNowrapSpan(entry) || entry.children.length !== 2) return null;
+        const score = entry.children[1];
+        if (!isSpanElement(score) || !score.classList.contains("tabular-nums")) return null;
+        entries.push(entry);
+      }
+      return entries.length > 0 ? entries : null;
+    }
+
+    // The loaded title the address names, or null for any other page.
+    function currentTitle() {
+      let match = null;
+      try {
+        match = new URL(location.href).pathname.match(/\/item\/([^/]+)\/?$/);
+      } catch (_) {
+        // No usable address.
+      }
+      const title = match && loadedTitles.get(decodeSegment(match[1]));
+      return (title && title.sameAs ? loadedTitles.get(title.sameAs) : title) || null;
+    }
+
+    function votesLabel(count, critics) {
+      let text = String(count);
+      try {
+        const lang = document.documentElement.getAttribute("lang") || undefined;
+        text = count.toLocaleString(lang, { notation: "compact", maximumFractionDigits: 1 });
+      } catch (_) {
+        // An unknown language tag: keep the plain number.
+      }
+      const noun = critics ? "review" : "vote";
+      return text + " " + noun + (count === 1 ? "" : "s");
+    }
+
+    function clearReception(row) {
+      // React keeps the block when the next title has no ratings and drops only
+      // the row, so the heading comes off the block that was marked.
+      const block = receptionRows.get(row);
+      if (!block) return;
+      receptionRows.delete(row);
+      block.removeAttribute("data-srl-reception");
+      for (let i = 0; i < row.children.length; i++) {
+        const entry = row.children[i].children[0];
+        if (!entry) continue;
+        entry.removeAttribute("data-srl-entry");
+        entry.removeAttribute("data-srl-votes");
+      }
+    }
+
+    function syncReception(row) {
+      const entries = row.isConnected ? receptionEntries(row) : null;
+      const title = currentTitle();
+      // Picking a season on a series page changes the address but neither the
+      // ratings nor, for a season Silo already knows, loads anything. So an
+      // unknown address keeps a block that is there and never starts one.
+      const wanted = title ? title.type === "movie" || title.type === "series" : receptionRows.has(row);
+      if (!entries || !wanted) {
+        clearReception(row);
+        return;
+      }
+      receptionRows.set(row, row.parentElement);
+      setAttr(row.parentElement, "data-srl-reception", "Reception");
+      const votes = title && title.votes;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const mark = entry.children[0];
+        const name = (mark.getAttribute("alt") || mark.textContent || "").trim();
+        const display = (entry.children[1].textContent || "").trim();
+        const sourceId = sourcesByName[name] || "";
+        const source = catalog[sourceId];
+        if (entry.getAttribute("data-srl-entry") !== sourceId) {
+          entry.setAttribute("data-srl-entry", sourceId);
+        }
+        // Votes show only beside the score they were counted for.
+        const known = votes && votes[name];
+        if (known && known.display === display) {
+          setAttr(entry, "data-srl-votes", votesLabel(known.votes, Boolean(source && source.critics)));
+          votesShownFor.set(entry, name + " " + display);
+        } else if (votes || votesShownFor.get(entry) !== name + " " + display) {
+          setAttr(entry, "data-srl-votes", "");
+        }
+      }
+    }
+
+    function syncReceptionRows(dirty) {
+      const rows = new Set(receptionRows.keys());
+      dirty.forEach((entry) => {
+        const row = entry.parentElement && entry.parentElement.parentElement;
+        if (row && receptionEntries(row)) rows.add(row);
+      });
+      rows.forEach(syncReception);
+    }
+
+    // A refetch can bring new counts for scores that stay the same, which
+    // changes nothing on the page for the observer to see.
+    onTitleLoaded = () => syncReceptionRows(new Set());
+
     function collectSubtreeWrappers(node, out) {
       if (!node || node.nodeType !== 1) return;
       if (isCandidateWrapper(node)) out.add(node);
@@ -601,6 +756,7 @@
         }
       }
       dirty.forEach(syncEntry);
+      syncReceptionRows(dirty);
     }
 
     function injectStyle() {
@@ -620,6 +776,7 @@
       const initial = new Set();
       collectSubtreeWrappers(root, initial);
       initial.forEach(syncEntry);
+      syncReceptionRows(initial);
       if (typeof MutationObserver === "function") {
         const observer = new MutationObserver(handleMutations);
         observer.observe(root, {

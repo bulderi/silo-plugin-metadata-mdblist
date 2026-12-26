@@ -13,6 +13,8 @@ with embedded SVG data URIs and CSS rules:
   3. Wraps same-origin window.fetch calls to /api/v2/catalog/items/<id> and
      /api/v2/capabilities/ratings to append enabled rating_sources beyond
      Silo's 3-rating title-page cap, formatted identically to Silo.
+  4. Lays a title page's ratings out as a Reception block: a heading, the
+     scores with their scale, and the number of votes behind each one.
 
 Display names, scales, and percent flags for declared Rating Sources come
 directly from manifest.json so renaming, rescaling, adding, or removing a
@@ -42,7 +44,7 @@ DEFAULT_MANIFEST = REPO_ROOT / "manifest.json"
 DEFAULT_LOGOS_DIR = EXTRAS / "logos"
 DEFAULT_RUNTIME_TEMPLATE = EXTRAS / "runtime.js"
 DEFAULT_OUTPUT_JS = EXTRAS / "silo-rating-logos.js"
-SCRIPT_VERSION = "2.2.1"
+SCRIPT_VERSION = "2.3.0"
 
 SVG_NS = "http://www.w3.org/2000/svg"
 XLINK_NS = "http://www.w3.org/1999/xlink"
@@ -96,6 +98,8 @@ class SourceSpec:
     label_prefix: str | None = None
     tier_scheme: TierScheme | None = None
     tier_logos: tuple[tuple[Tier, str], ...] = ()
+    # The score averages professional reviews, so its count is not of votes.
+    critics: bool = False
 
     @property
     def colors_score(self) -> bool:
@@ -122,6 +126,8 @@ class _ResolvedSource:
         }
         if self.zero_is_unrated:
             entry["zeroIsUnrated"] = True
+        if self.spec is not None and self.spec.critics:
+            entry["critics"] = True
         if self.tiers:
             entry["tiers"] = [[_json_number(threshold), tier.value] for threshold, tier in self.tiers]
         return entry
@@ -246,6 +252,7 @@ SOURCE_SPECS: dict[str, SourceSpec] = {
         logo="rt_brand",
         tier_scheme=TierScheme.RT,
         tier_logos=((Tier.FRESH, "rt_fresh"), (Tier.ROTTEN, "rt_rotten")),
+        critics=True,
     ),
     "rt_audience": SourceSpec(
         logo="rt_brand",
@@ -256,12 +263,13 @@ SOURCE_SPECS: dict[str, SourceSpec] = {
     "metacritic": SourceSpec(
         logo="metacritic_square",
         tier_scheme=TierScheme.METACRITIC,
+        critics=True,
     ),
     "metacritic_user": SourceSpec(
         logo="metacritic_circle",
         tier_scheme=TierScheme.METACRITIC,
     ),
-    "rogerebert": SourceSpec(logo="rogerebert"),
+    "rogerebert": SourceSpec(logo="rogerebert", critics=True),
     "myanimelist": SourceSpec(logo="myanimelist"),
     "mdblist": SourceSpec(logo="mdblist"),
     "anilist": SourceSpec(logo="anilist"),
@@ -286,6 +294,65 @@ MC_TIER_COLORS: tuple[tuple[Tier, str], ...] = (
     (Tier.MID, "#FFBD3F"),
     (Tier.LOW, "#FF6874"),
 )
+
+# The Reception block on title pages. Everything it adds is drawn with ::before
+# and ::after, so React's own nodes stay as they are.
+_RECEPTION_CSS = """[data-srl-reception] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  width: 100%;
+}
+[data-srl-reception]::before {
+  content: attr(data-srl-reception);
+  color: var(--muted-foreground);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+[data-srl-reception]::after {
+  content: "";
+  flex: 1 1 0;
+  max-width: 10rem;
+  height: 1px;
+  background: color-mix(in srgb, var(--foreground) 22%, transparent);
+}
+.detail-hero-facts > [data-srl-reception] {
+  margin-block: 0.375rem 0.625rem;
+}
+.detail-hero-facts > [data-srl-reception] > div {
+  order: 1;
+  flex: 0 0 100%;
+  align-items: flex-start;
+  gap: 0.625rem 1.25rem;
+}
+[data-srl-entry] {
+  display: inline-grid;
+  grid-template-columns: auto auto;
+  justify-content: start;
+  align-items: center;
+  gap: 0 0.375rem;
+}
+[data-srl-entry] > span:last-child {
+  font-size: 1rem;
+  line-height: 1.25rem;
+}
+[data-srl-entry] > span:last-child::after {
+  margin-inline-start: 0.125rem;
+  color: var(--muted-foreground);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 0;
+}
+[data-srl-votes]::after {
+  content: attr(data-srl-votes);
+  grid-column: 1 / -1;
+  color: var(--muted-foreground);
+  font-size: 0.6875rem;
+  line-height: 1rem;
+}"""
 
 _SVG_SAFE_CHARS = " !'()*+,-./:;=?@[]^_`~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
@@ -581,6 +648,13 @@ def _build_css(logos_dir: Path, resolved: list[_ResolvedSource]) -> str:
         for tier, color in MC_TIER_COLORS:
             blocks.append(f'[data-srl-tier="{tier.value}"] > span:last-child {{\n  --srl-mc-color: {color};\n}}')
 
+    blocks.append(_RECEPTION_CSS)
+    for src in resolved:
+        if not src.percent:
+            blocks.append(
+                f'[data-srl-entry="{src.id}"] > span:last-child::after {{\n  content: "/{_fmt_num(src.scale)}";\n}}'
+            )
+
     return "\n".join(blocks)
 
 
@@ -649,6 +723,9 @@ def build_js(
  *   reuses a node for another source, score, or size.
  * - Injects a <style> tag drawing each SVG on ::before while keeping the
  *   original text node intact for React, screen readers, and copy-paste.
+ * - Marks a library title's rating row with data-srl-reception,
+ *   data-srl-entry, and data-srl-votes; CSS draws the heading, scales, and vote
+ *   counts from them.
  * - Leaves unknown sources and partial names (such as "RT Top Critics")
  *   untouched in Silo's native typography.
  */
