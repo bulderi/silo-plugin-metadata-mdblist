@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "bulderi.mdblist-plus",
-        "version": "1.4.1",
+        "version": "1.4.2",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -123,7 +123,7 @@
         "presentation": {
           "display_name": "MDBList Ratings Plus",
           "summary": "IMDb, TMDB, Letterboxd, Rotten Tomatoes, Metacritic, Roger Ebert and MyAnimeList ratings, MDBList's own score, age ratings, and missing basics from MDBList.",
-          "description_markdown": "Fills in what other metadata providers leave empty: IMDb and TMDB ratings, Letterboxd's rating, the Rotten Tomatoes critic and audience scores, Metacritic's critic and user scores, Roger Ebert's stars, MyAnimeList's score, MDBList's own score, the Common Sense age rating, the release certification, and basics such as year, release date, runtime, language, genres, and show status.\n\nSilo stores every one of these ratings and shows each only after an administrator turns it on under Settings \u003e Library \u0026 Metadata \u003e Ratings. A title page shows at most three ratings, IMDb and TMDB among them, so turn on the one you want most.\n\nThis provider never identifies an item. It looks up titles that another provider has already matched, using the IMDb or TMDB ID that provider resolved (or the TVDB ID for series), so it must sit *below* a primary metadata provider such as TMDB in a library's provider chain.",
+          "description_markdown": "Fills in what other metadata providers leave empty: IMDb and TMDB ratings, Letterboxd's rating, the Rotten Tomatoes critic and audience scores, Metacritic's critic and user scores, Roger Ebert's stars, MyAnimeList's score, MDBList's own score, the Common Sense age rating, the release certification, and basics such as year, release date, runtime, language, genres, and show status.\n\nSilo stores every one of these ratings. It always shows IMDb and TMDB, and shows each of the others only after an administrator turns it on under Settings \u003e Library \u0026 Metadata \u003e Ratings. A title page shows at most three ratings, IMDb and TMDB among them, so turn on the one you want most.\n\nThis provider never identifies an item. It looks up titles that another provider has already matched, using the IMDb or TMDB ID that provider resolved (or the TVDB ID for series), so it must sit *below* a primary metadata provider such as TMDB in a library's provider chain.",
           "setup_markdown": "Remove the official MDBList Ratings plugin first, so two plugins do not fetch the same ratings. Then create a free API key in your MDBList preferences, add it below, then add **MDBList** to a library's metadata provider chain at a lower priority than your primary provider.\n\nThe free tier allows 1000 requests per day. Lookups that arrive together are sent as one batch request, and Silo's hourly Bulk Metadata Enrichment task sends up to 200 titles at a time. When the quota runs out the plugin pauses until it resets and tells Silo so, and Silo looks those titles up again later; it never fails a metadata refresh.",
           "homepage_url": "https://mdblist.com",
           "source_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist",
@@ -135,30 +135,30 @@
         }
       },
       "repo_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist",
-      "checksums_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.1/checksums.txt",
+      "checksums_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.2/checksums.txt",
       "binaries": {
         "darwin/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.1/plugin-darwin-arm64",
-          "checksum": "aa733a23176974525427b17449894b9a12ce849ae6a27028d2ac59a6980aa7fc"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.2/plugin-darwin-arm64",
+          "checksum": "ee76f0a6ec05bc786aaa06c4e0f90732284f40909e689d21fbc11a5f28770f21"
         },
         "freebsd/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.1/plugin-freebsd-amd64",
-          "checksum": "ec2ae6a750533d7cfa1f8e0ee96fe96a29e0e3a8fe36a27b578af8dfb46bba27"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.2/plugin-freebsd-amd64",
+          "checksum": "1b52bc514eaee5c752d8a1a32f9830e0b62dfdbf9cfa776c956ce0071be4e453"
         },
         "freebsd/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.1/plugin-freebsd-arm64",
-          "checksum": "ad056c83d882e3cb07e0958ee74f973734456d885dd078ebe15378c5ff615c61"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.2/plugin-freebsd-arm64",
+          "checksum": "ee4740a839439a2792d3527f45b53224c2ba342b3c5e428b5da4c66afe5a1c6c"
         },
         "linux/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.1/plugin-linux-amd64",
-          "checksum": "f818e7a5a0c12ec9733b094dd66f5f87a8948249e60549879507a01a022092b9"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.2/plugin-linux-amd64",
+          "checksum": "0617cc9817787512e4d77c4db8e28d6e03d8507569fc43a80bd6820b4af4cff4"
         },
         "linux/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.1/plugin-linux-arm64",
-          "checksum": "88bcb83e68be2bce0468ca0fdee69127a433fe6a7a57e3109befbcd81039beaf"
+          "url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.2/plugin-linux-arm64",
+          "checksum": "9d0d1468f2081415abf3d02b840110077ac48f86997ec6cac514193622e00d05"
         }
       },
-      "bundle_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.1/plugin.sigstore.json"
+      "bundle_url": "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases/download/v1.4.2/plugin.sigstore.json"
     }
   ]
 }
