@@ -3,11 +3,33 @@
 Notable changes to MDBList Ratings Plus, an unofficial build of the MDBList
 plugin, called the Letterboxd build before 0.5.2-plus. Versions follow
 `version` in `manifest.json`, and each release is tagged `v<version>`. From
-1.0.0 the build has its own semantic version, and each release names the
-official version it is based on. Before that, a version was the official
-version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
+1.0.0 the build has its own semantic version. Before that, a version was the
+official version plus `-plus` (`-letterboxd` before 0.5.2-plus), then `.1`, `.2` and so
 on for releases with only this build's changes. Changes to the official
 plugin are listed in its [releases](https://github.com/Silo-Server/silo-plugin-metadata-mdblist/releases).
+
+## 1.4.2 — 2026-12-26
+
+Based on the official 0.5.2.
+
+- One odd answer from MDBList no longer costs up to 90 extra requests, or leaves
+  the other titles of the same batch without an answer.
+- An empty (`null`) batch answer is treated as an outage. Before, every title in
+  the batch counted as unknown to MDBList, and Silo waits 30 days before it asks
+  about such a title again.
+- Silo no longer records a person as not found because of this plugin.
+- The API key is removed from error text and log lines even when a server sends
+  it back with its characters encoded differently.
+
+The rating logos script (2.3.1):
+
+- Title pages in your library show the ratings as a **Reception** block, with the
+  scale and the number of votes behind each score.
+- A title page no longer hangs when Silo does not answer which ratings are turned
+  on. It shows Silo's own ratings after five seconds.
+- Trakt and TVDB scores from NFO files are shown when they are turned on.
+- A rating source turned on or off can take up to a minute to show on an open
+  page. Reload the page to see it at once.
 
 ## 1.4.1 — 2026-12-23
 
