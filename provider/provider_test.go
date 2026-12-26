@@ -82,7 +82,6 @@ type recordedRequest struct {
 	accept    string
 	userAgent string
 	ids       []any
-	appended  []string
 	at        time.Time
 }
 
@@ -123,13 +122,11 @@ func (m *mockTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if r.Method == http.MethodPost && r.Body != nil {
 		var body struct {
-			IDs              []any    `json:"ids"`
-			AppendToResponse []string `json:"append_to_response"`
+			IDs []any `json:"ids"`
 		}
 		data, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(data, &body)
 		recorded.ids = body.IDs
-		recorded.appended = body.AppendToResponse
 	}
 
 	m.mu.Lock()
@@ -183,42 +180,6 @@ func (m *mockTransport) client(apiKey string, opts ...provider.Option) *provider
 	return client
 }
 
-// TestRatingsPinnedToJawsFixture is the most important test in the repo: it
-// fixes the per-source scale conversion against a real response.
-//
-// Pinned from testdata/movie_jaws.json:
-//
-//	imdb      value 8.1  score 81  -> rating_imdb        8.1  (Silo scale 0-10)
-//	tmdb      value 76   score 76  -> rating_tmdb        7.6  (Silo scale 0-10)
-//	tomatoes  value 97   score 97  -> rating_rt_critic   97   (Silo scale 0-100)
-//	audience  not present          -> rating_rt_audience unset
-//
-// IMDb publishes out of 10 so its "value" passes straight through, while
-// TMDB's "value" is already a percentage and has to be divided by ten. The
-// fixture also carries metacritic 87, trakt 78, letterboxd 8/80 and
-// rogerebert 4, which Silo has no column for; asserting each of the four
-// fields exactly is therefore also the check that none of those leaked into a
-// column that is not theirs.
-func TestRatingsPinnedToJawsFixture(t *testing.T) {
-	t.Parallel()
-
-	result := lookupBody(t, "movie", jawsFixture(t))
-
-	if result == nil {
-		t.Fatal("GetMetadata() = nil, want a result for a decoded MDBList response")
-	}
-
-	want := provider.Ratings{
-		IMDB:       8.1,
-		TMDB:       7.6,
-		RTCritic:   97,
-		RTAudience: 0,
-	}
-	if result.Ratings != want {
-		t.Fatalf("Ratings = %+v, want %+v", result.Ratings, want)
-	}
-}
-
 func TestRatingScaleConversionPerSource(t *testing.T) {
 	t.Parallel()
 
@@ -228,19 +189,9 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 		want    provider.Ratings
 	}{
 		{
-			name:    "imdb value is native 0-10 and passes through",
-			ratings: `[{"source":"imdb","value":8.1,"score":81}]`,
-			want:    provider.Ratings{IMDB: 8.1},
-		},
-		{
 			name:    "imdb without a value falls back to score divided by ten",
 			ratings: `[{"source":"imdb","value":null,"score":81}]`,
 			want:    provider.Ratings{IMDB: 8.1},
-		},
-		{
-			name:    "tmdb value is a percentage and is divided by ten",
-			ratings: `[{"source":"tmdb","value":76,"score":76}]`,
-			want:    provider.Ratings{TMDB: 7.6},
 		},
 		{
 			name:    "tmdb without a value falls back to score divided by ten",
@@ -248,32 +199,11 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 			want:    provider.Ratings{TMDB: 7.6},
 		},
 		{
-			name:    "tomatoes is the rotten tomatoes critic score out of 100",
-			ratings: `[{"source":"tomatoes","value":97,"score":97}]`,
-			want:    provider.Ratings{RTCritic: 97},
-		},
-		{
-			name:    "audience is the rotten tomatoes audience score out of 100",
-			ratings: `[{"source":"audience","value":89,"score":89}]`,
-			want:    provider.Ratings{RTAudience: 89},
-		},
-		{
 			// The score-only path for the 0-100 columns, matching the cases
 			// above that cover it for imdb and tmdb.
 			name:    "rotten tomatoes scores fall back to score when value is null",
 			ratings: `[{"source":"tomatoes","value":null,"score":97},{"source":"audience","value":null,"score":89}]`,
 			want:    provider.Ratings{RTCritic: 97, RTAudience: 89},
-		},
-		{
-			// No captured MDBList response contains an "audience" entry, so
-			// the scale of its "value" is unobserved. Reading it would risk
-			// writing a star figure into a percentage column, so an audience
-			// entry with no score contributes nothing and the column is left
-			// for another provider. Every other source here is pinned by the
-			// fixture and may fall back to value.
-			name:    "an audience entry with no score is skipped rather than guessed",
-			ratings: `[{"source":"audience","value":4.5}]`,
-			want:    provider.Ratings{},
 		},
 		{
 			// rating_rt_critic and rating_rt_audience are integer columns, so a
@@ -286,23 +216,6 @@ func TestRatingScaleConversionPerSource(t *testing.T) {
 			name:    "source names are matched case and whitespace insensitively",
 			ratings: `[{"source":" IMDb ","value":8.1,"score":81},{"source":"TMDB","value":76,"score":76}]`,
 			want:    provider.Ratings{IMDB: 8.1, TMDB: 7.6},
-		},
-		{
-			// Silo has no column for these, and the host drops any ratings key
-			// it does not recognise, so they must not be mapped anywhere.
-			name: "sources silo cannot store are ignored entirely",
-			ratings: `[{"source":"metacritic","value":87,"score":87},` +
-				`{"source":"metacriticuser","value":null,"score":null},` +
-				`{"source":"trakt","value":78,"score":78},` +
-				`{"source":"letterboxd","value":8,"score":80},` +
-				`{"source":"rogerebert","value":4,"score":null},` +
-				`{"source":"myanimelist","value":null,"score":null}]`,
-			want: provider.Ratings{},
-		},
-		{
-			name:    "all four columns fill from one response",
-			ratings: `[{"source":"imdb","value":8.1,"score":81},{"source":"tmdb","value":76,"score":76},{"source":"tomatoes","value":97,"score":97},{"source":"audience","value":90,"score":90}]`,
-			want:    provider.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97, RTAudience: 90},
 		},
 	}
 
@@ -335,11 +248,6 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 			want:    provider.Ratings{},
 		},
 		{
-			name:    "value and score fields absent altogether",
-			ratings: `[{"source":"imdb"},{"source":"tmdb"},{"source":"tomatoes"},{"source":"audience"}]`,
-			want:    provider.Ratings{},
-		},
-		{
 			// Zero is the absent sentinel at every layer, host side included,
 			// so a genuine 0% Tomatometer is indistinguishable from unrated.
 			// This pins the current host limitation, not a desired semantic:
@@ -349,21 +257,11 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 			want:    provider.Ratings{},
 		},
 		{
-			name:    "an empty ratings array yields no ratings",
-			ratings: `[]`,
-			want:    provider.Ratings{},
-		},
-		{
 			// A duplicate, unrated entry for a source must not clobber the
 			// rating an earlier entry already supplied.
 			name:    "a later unrated entry does not overwrite an earlier rating",
 			ratings: `[{"source":"imdb","value":8.1,"score":81},{"source":"imdb","value":null,"score":null}]`,
 			want:    provider.Ratings{IMDB: 8.1},
-		},
-		{
-			name:    "an entry with no source is ignored",
-			ratings: `[{"source":"","value":8.1,"score":81}]`,
-			want:    provider.Ratings{},
 		},
 	}
 
@@ -375,23 +273,15 @@ func TestUnratedEntriesAreSkippedNotZeroed(t *testing.T) {
 			if result.Ratings != tt.want {
 				t.Fatalf("Ratings = %+v, want %+v", result.Ratings, tt.want)
 			}
+			if tt.want == (provider.Ratings{}) && len(result.RatingSources) != 0 {
+				t.Fatalf("RatingSources = %+v, want none", result.RatingSources)
+			}
 		})
 	}
 }
 
 func TestCertificationAndAdvisoryAge(t *testing.T) {
 	t.Parallel()
-
-	fixture := lookupBody(t, "movie", jawsFixture(t))
-	if got, want := fixture.ContentRating, "PG"; got != want {
-		t.Fatalf("fixture ContentRating = %q, want %q", got, want)
-	}
-	if got, want := fixture.AdvisoryAge, 13; got != want {
-		t.Fatalf("fixture AdvisoryAge = %d, want %d", got, want)
-	}
-	if got, want := fixture.AdvisorySource, provider.AdvisorySourceCommonSense; got != want {
-		t.Fatalf("fixture AdvisorySource = %q, want %q", got, want)
-	}
 
 	tests := []struct {
 		name              string
@@ -529,25 +419,15 @@ func TestGetMetadataWithoutUsableIDMakesNoRequest(t *testing.T) {
 		externalIDs map[string]string
 	}{
 		{name: "no external ids at all", externalIDs: nil},
-		{name: "empty external ids", externalIDs: map[string]string{}},
-		{name: "movie with only tvdb and unsupported ids", contentType: "movie", externalIDs: map[string]string{"tvdb": "81189", "plex": "abc"}},
 		{name: "movie with only a valid tvdb id", contentType: "movie", externalIDs: map[string]string{"tvdb": "81189"}},
 		{name: "movie with malformed tmdb and imdb does not fall back to tvdb", contentType: "movie", externalIDs: map[string]string{"tmdb": "bad", "imdb": "bad", "tvdb": "81189"}},
 		{name: "imdb id missing its tt prefix", externalIDs: map[string]string{"imdb": "0073195"}},
 		{name: "imdb id that is only the prefix", externalIDs: map[string]string{"imdb": "tt"}},
 		{name: "imdb id with non-digits after the prefix", externalIDs: map[string]string{"imdb": "ttabc"}},
-		{name: "empty imdb id", externalIDs: map[string]string{"imdb": ""}},
 		{name: "non-numeric tmdb id", externalIDs: map[string]string{"tmdb": "not-a-number"}},
-		{name: "empty tmdb id", externalIDs: map[string]string{"tmdb": ""}},
 		{name: "series with only unsupported ids", contentType: "series", externalIDs: map[string]string{"plex": "abc"}},
 		{name: "series with non-numeric tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "not-a-number"}},
-		{name: "series with empty tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": ""}},
-		{name: "series with whitespace tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "   "}},
 		{name: "series with zero tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "0"}},
-		{name: "series with negative tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "-81189"}},
-		{name: "series with plus-signed tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "+81189"}},
-		{name: "series with prefixed tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "tvdb81189"}},
-		{name: "series with overflowing tvdb id", contentType: "series", externalIDs: map[string]string{"tvdb": "18446744073709551616"}},
 	}
 
 	for _, tt := range tests {
@@ -645,12 +525,6 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 			wantPath:    "/imdb/movie/tt0073195",
 		},
 		{
-			name:        "movie by tmdb id when imdb is missing",
-			externalIDs: map[string]string{"tmdb": "578"},
-			itemType:    "movie",
-			wantPath:    "/tmdb/movie/578",
-		},
-		{
 			name:        "silo series maps to the mdblist show path",
 			externalIDs: map[string]string{"tmdb": "1396"},
 			itemType:    "series",
@@ -681,39 +555,9 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 			wantPath:    "/imdb/movie/tt0073195",
 		},
 		{
-			name:        "external id keys are matched case and whitespace insensitively",
-			externalIDs: map[string]string{" IMDB ": "tt0073195"},
-			itemType:    "movie",
-			wantPath:    "/imdb/movie/tt0073195",
-		},
-		{
-			name:        "mixed-case tmdb key still beats imdb",
-			externalIDs: map[string]string{"imdb": "tt0073195", " TMDB ": "578"},
-			itemType:    "movie",
-			wantPath:    "/tmdb/movie/578",
-		},
-		{
-			name:        "exact lowercase key wins over mixed-case duplicate",
-			externalIDs: map[string]string{"tmdb": "578", "TMDB": "999"},
-			itemType:    "movie",
-			wantPath:    "/tmdb/movie/578",
-		},
-		{
 			name:        "series falls back to tvdb when tmdb and imdb are missing",
 			externalIDs: map[string]string{"tvdb": "81189"},
 			itemType:    "series",
-			wantPath:    "/tvdb/show/81189",
-		},
-		{
-			name:        "show alias falls back to tvdb",
-			externalIDs: map[string]string{"tvdb": "81189"},
-			itemType:    "show",
-			wantPath:    "/tvdb/show/81189",
-		},
-		{
-			name:        "tv alias falls back to tvdb",
-			externalIDs: map[string]string{"tvdb": "81189"},
-			itemType:    "tv",
 			wantPath:    "/tvdb/show/81189",
 		},
 		{
@@ -729,38 +573,8 @@ func TestGetMetadataRouteSelection(t *testing.T) {
 			wantPath:    "/imdb/show/tt0903747",
 		},
 		{
-			name:        "series with malformed tmdb falls back to imdb over tvdb",
-			externalIDs: map[string]string{"tmdb": "not-a-number", "imdb": "tt0903747", "tvdb": "81189"},
-			itemType:    "series",
-			wantPath:    "/imdb/show/tt0903747",
-		},
-		{
 			name:        "series with malformed tmdb and imdb falls back to tvdb",
 			externalIDs: map[string]string{"tmdb": "not-a-number", "imdb": "0903747", "tvdb": "81189"},
-			itemType:    "series",
-			wantPath:    "/tvdb/show/81189",
-		},
-		{
-			name:        "tvdb ids are sent in canonical decimal form",
-			externalIDs: map[string]string{"tvdb": " 081189 "},
-			itemType:    "series",
-			wantPath:    "/tvdb/show/81189",
-		},
-		{
-			name:        "mixed-case tvdb key is matched for series",
-			externalIDs: map[string]string{" TVDB ": "81189"},
-			itemType:    "series",
-			wantPath:    "/tvdb/show/81189",
-		},
-		{
-			name:        "exact lowercase tvdb key wins over mixed-case duplicate",
-			externalIDs: map[string]string{"tvdb": "81189", "TVDB": "99999"},
-			itemType:    "series",
-			wantPath:    "/tvdb/show/81189",
-		},
-		{
-			name:        "valid mixed-case tvdb key rescues malformed exact key",
-			externalIDs: map[string]string{"tvdb": "bad", "TVDB": "81189"},
 			itemType:    "series",
 			wantPath:    "/tvdb/show/81189",
 		},

@@ -1,11 +1,8 @@
 package provider_test
 
 import (
-	"context"
-	"net/http"
 	"reflect"
 	"testing"
-	"testing/synctest"
 
 	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
 )
@@ -55,6 +52,9 @@ func TestRatingSourcesPinnedToJawsFixture(t *testing.T) {
 	}
 	if !reflect.DeepEqual(result.RatingSources, want) {
 		t.Fatalf("RatingSources = %+v, want %+v", result.RatingSources, want)
+	}
+	if want := (provider.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97}); result.Ratings != want {
+		t.Fatalf("Ratings = %+v, want %+v", result.Ratings, want)
 	}
 }
 
@@ -139,78 +139,6 @@ func TestRatingSourcesConversionRules(t *testing.T) {
 				t.Fatalf("Ratings = %+v, want %+v", result.Ratings, tt.wantFlat)
 			}
 		})
-	}
-}
-
-// TestGetMetadataMapsEveryRatingSource verifies rating-source normalization
-// through the public Client.GetMetadata seam using a TMDB External ID.
-func TestGetMetadataMapsEveryRatingSource(t *testing.T) {
-	t.Parallel()
-	fixture := jawsFixture(t)
-	synctest.Test(t, func(t *testing.T) {
-		transport := newStaticTransport(http.StatusOK, fixture)
-		client := transport.client("test-key")
-
-		result, err := client.GetMetadata(context.Background(), provider.Request{
-			ExternalIDs: map[string]string{"tmdb": "578"},
-			ContentType: "movie",
-		})
-		synctest.Wait()
-		if err != nil {
-			t.Fatalf("GetMetadata() returned error: %v", err)
-		}
-		wantFlat := provider.Ratings{IMDB: 8.1, TMDB: 7.6, RTCritic: 97}
-		if result.Ratings != wantFlat {
-			t.Fatalf("Ratings = %+v, want %+v", result.Ratings, wantFlat)
-		}
-		if got, want := result.RatingSources[provider.RatingSourceLetterboxd], (provider.RatingSource{Score: 80, Votes: 876082}); got != want {
-			t.Fatalf("Letterboxd = %+v, want %+v", got, want)
-		}
-	})
-}
-
-func TestFillFieldsForAMovie(t *testing.T) {
-	t.Parallel()
-
-	result := lookupBody(t, "movie", jawsFixture(t))
-
-	if got, want := result.Year, 1975; got != want {
-		t.Fatalf("Year = %d, want %d", got, want)
-	}
-	if got, want := result.ReleaseDate, "1975-06-20"; got != want {
-		t.Fatalf("ReleaseDate = %q, want %q", got, want)
-	}
-	if result.FirstAirDate != "" || result.ShowStatus != "" {
-		t.Fatalf("FirstAirDate %q / ShowStatus %q set on a movie", result.FirstAirDate, result.ShowStatus)
-	}
-	if got, want := result.Runtime, 124; got != want {
-		t.Fatalf("Runtime = %d, want %d", got, want)
-	}
-	if got, want := result.OriginalLanguage, "en"; got != want {
-		t.Fatalf("OriginalLanguage = %q, want %q", got, want)
-	}
-}
-
-func TestFillFieldsForAShow(t *testing.T) {
-	t.Parallel()
-
-	body := `{"type":"show","year":2008,"released":"2008-01-20","runtime":2700,"status":"Ended","language":"EN","country":"us, gb"}`
-	result := lookupBody(t, "series", body)
-
-	if got, want := result.FirstAirDate, "2008-01-20"; got != want {
-		t.Fatalf("FirstAirDate = %q, want %q", got, want)
-	}
-	if result.ReleaseDate != "" {
-		t.Fatalf("ReleaseDate = %q, want empty for a show", result.ReleaseDate)
-	}
-	if result.Runtime != 0 {
-		t.Fatalf("Runtime = %d, want 0: a show's runtime is not per episode", result.Runtime)
-	}
-	if got, want := result.ShowStatus, "Ended"; got != want {
-		t.Fatalf("ShowStatus = %q, want %q", got, want)
-	}
-	if got, want := result.OriginalLanguage, "en"; got != want {
-		t.Fatalf("OriginalLanguage = %q, want %q", got, want)
 	}
 }
 

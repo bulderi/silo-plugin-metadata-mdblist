@@ -59,46 +59,26 @@ func (c *Client) GetMetadata(ctx context.Context, req Request) (*Result, error) 
 // that contract, while sending IMDb's tt-prefixed strings relies on behavior
 // the schema does not promise. IMDb comes second, and TVDB is a show-only
 // fallback for series that lack both TMDB and IMDb IDs; movies never query by
-// TVDB. Keys are matched case- and whitespace-insensitively so callers do not
-// have to normalize map keys before calling GetMetadata.
+// TVDB.
 func lookupID(externalIDs map[string]string, mediaType string) (idProvider, externalID string, ok bool) {
-	if tmdbID := findExternalID(externalIDs, "tmdb", normalizeNumericID); tmdbID != "" {
+	if tmdbID := normalizeNumericID(externalIDs["tmdb"]); tmdbID != "" {
 		return "tmdb", tmdbID, true
 	}
-	if imdbID := findExternalID(externalIDs, "imdb", normalizeIMDbID); imdbID != "" {
+	if imdbID := normalizeIMDbID(externalIDs["imdb"]); imdbID != "" {
 		return "imdb", imdbID, true
 	}
 	if mediaType == "show" {
-		if tvdbID := findExternalID(externalIDs, "tvdb", normalizeNumericID); tvdbID != "" {
+		if tvdbID := normalizeNumericID(externalIDs["tvdb"]); tvdbID != "" {
 			return "tvdb", tvdbID, true
 		}
 	}
 	return "", "", false
 }
 
-func findExternalID(externalIDs map[string]string, target string, normalize func(string) string) string {
-	if id := normalize(externalIDs[target]); id != "" {
-		return id
-	}
-	var keys []string
-	for key := range externalIDs {
-		if strings.ToLower(strings.TrimSpace(key)) == target {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
-		if id := normalize(externalIDs[key]); id != "" {
-			return id
-		}
-	}
-	return ""
-}
-
 func normalizeIMDbID(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	digits, ok := strings.CutPrefix(value, "tt")
-	if !ok || digits == "" {
+	if !ok {
 		return ""
 	}
 	if _, err := strconv.ParseUint(digits, 10, 64); err != nil {

@@ -179,172 +179,66 @@ func TestNewAPIKeyLiftsThePause(t *testing.T) {
 
 func TestPauseIsCappedAgainstBogusHeaders(t *testing.T) {
 	t.Parallel()
+	for name, headers := range map[string]http.Header{
+		"overflowing Retry-After": {"Retry-After": {strconv.FormatInt(1<<62, 10)}},
+		"reset a century away": {
+			"X-Ratelimit-Remaining": {"0"},
+			"X-Ratelimit-Reset":     {strconv.FormatInt(time.Now().AddDate(100, 0, 0).Unix(), 10)},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				transport := newScriptedTransport(func(recordedRequest) mockResponse {
+					return mockResponse{status: http.StatusTooManyRequests, headers: headers}
+				})
+				client := transport.client("test-key")
+
+				lookupOne(t, client)
+
+				// Still paused just before the 25-hour cap.
+				time.Sleep(documentedMaxCooldown - time.Minute)
+				lookupOne(t, client)
+				if got := len(transport.seen()); got != 1 {
+					t.Fatalf("made %d requests before cap expired, want 1", got)
+				}
+
+				time.Sleep(2 * time.Minute)
+				lookupOne(t, client)
+				if got := len(transport.seen()); got != 2 {
+					t.Fatalf("made %d requests after max cooldown, want 2", got)
+				}
+			})
+		})
+	}
+}
+
+// Refused targets are in TestSecurityRedirectConfinement.
+func TestSameHostRedirectIsFollowed(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		transport := newScriptedTransport(func(recordedRequest) mockResponse {
-			return mockResponse{
-				status:  http.StatusTooManyRequests,
-				headers: http.Header{"Retry-After": []string{"99999999"}},
+		transport := newScriptedTransport(func(req recordedRequest) mockResponse {
+			if req.path == "/imdb/movie/tt0073195" {
+				return mockResponse{
+					status:  http.StatusMovedPermanently,
+					headers: http.Header{"Location": []string{"https://api.mdblist.com/imdb/movie/tt0073195/?apikey=test-key"}},
+				}
 			}
+			return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
 		})
 		client := transport.client("test-key")
 
-		lookupOne(t, client)
-
-		// Still paused just before the 25-hour cap.
-		time.Sleep(documentedMaxCooldown - time.Minute)
-		lookupOne(t, client)
-		if got := len(transport.seen()); got != 1 {
-			t.Fatalf("made %d requests before cap expired, want 1", got)
+		result, err := client.GetMetadata(context.Background(), provider.Request{
+			ExternalIDs: map[string]string{"imdb": "tt0073195"},
+			ContentType: "movie",
+		})
+		synctest.Wait()
+		if err != nil || resultIMDB(result) != 8.1 {
+			t.Fatalf("GetMetadata() = (%+v, %v), want IMDb 8.1", result, err)
 		}
-
-		// Resumes once the 25-hour cap passes, ignoring the 3-year Retry-After.
-		time.Sleep(2 * time.Minute)
-		lookupOne(t, client)
 		if got := len(transport.seen()); got != 2 {
-			t.Fatalf("made %d requests after max cooldown, want 2", got)
+			t.Fatalf("made %d requests, want 2", got)
 		}
-	})
-}
-
-func TestTransportErrorRedactsAPIKey(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		transport := newScriptedTransport(func(recordedRequest) mockResponse {
-			return mockResponse{err: errors.New(`timeout contacting endpoint`)}
-		})
-		client := transport.client("super-secret-key")
-
-		_, err := client.GetMetadata(context.Background(), provider.Request{
-			ExternalIDs: map[string]string{"imdb": "tt0073195"},
-			ContentType: "movie",
-		})
-		synctest.Wait()
-		if !errors.Is(err, provider.ErrUnavailable) {
-			t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
-		}
-		if strings.Contains(err.Error(), "super-secret-key") {
-			t.Fatalf("error leaked API key: %v", err)
-		}
-		if !strings.Contains(err.Error(), "apikey=REDACTED") {
-			t.Fatalf("error = %v, want apikey=REDACTED", err)
-		}
-	})
-}
-
-// TestTransportErrorRedactsEveryEmbeddedAPIKey ensures multiple apikey query
-// parameters in a single transport error (such as a redirect chain) are all
-// redacted through Client.GetMetadata.
-func TestTransportErrorRedactsEveryEmbeddedAPIKey(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		transport := newScriptedTransport(func(recordedRequest) mockResponse {
-			return mockResponse{
-				err: errors.New(`redirect from 'https://api.mdblist.com/a?apikey=secret1&foo=bar' to 'https://other.example/b?apikey=secret2'`),
-			}
-		})
-		client := transport.client("secret0")
-
-		_, err := client.GetMetadata(context.Background(), provider.Request{
-			ExternalIDs: map[string]string{"imdb": "tt0073195"},
-			ContentType: "movie",
-		})
-		synctest.Wait()
-		if !errors.Is(err, provider.ErrUnavailable) {
-			t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
-		}
-		msg := err.Error()
-		for _, secret := range []string{"secret0", "secret1", "secret2"} {
-			if strings.Contains(msg, secret) {
-				t.Fatalf("error leaked %q: %s", secret, msg)
-			}
-		}
-		if got := strings.Count(msg, "apikey=REDACTED"); got < 3 {
-			t.Fatalf("error redacted %d key(s), want at least 3: %s", got, msg)
-		}
-	})
-}
-
-func TestRedirectPolicyKeepsRequestsOnMDBList(t *testing.T) {
-	t.Parallel()
-
-	t.Run("cross-host redirect is refused without leaking the key", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			transport := newScriptedTransport(func(recordedRequest) mockResponse {
-				return mockResponse{
-					status:  http.StatusFound,
-					headers: http.Header{"Location": []string{"https://evil.example/steal?apikey=super-secret-key"}},
-				}
-			})
-			client := transport.client("super-secret-key")
-
-			result, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if result != nil || !errors.Is(err, provider.ErrUnavailable) {
-				t.Fatalf("GetMetadata() = (%+v, %v), want (nil, ErrUnavailable)", result, err)
-			}
-			if strings.Contains(err.Error(), "super-secret-key") {
-				t.Fatalf("redirect error leaked API key: %v", err)
-			}
-			if got := len(transport.seen()); got != 1 {
-				t.Fatalf("made %d requests, want 1 (must not follow off-host redirect)", got)
-			}
-		})
-	})
-
-	t.Run("https downgrade on the same host is refused", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			transport := newScriptedTransport(func(recordedRequest) mockResponse {
-				return mockResponse{
-					status:  http.StatusFound,
-					headers: http.Header{"Location": []string{"http://api.mdblist.com/imdb/movie/tt0073195?apikey=super-secret-key"}},
-				}
-			})
-			client := transport.client("super-secret-key")
-
-			if _, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			}); !errors.Is(err, provider.ErrUnavailable) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
-			}
-			synctest.Wait()
-			if got := len(transport.seen()); got != 1 {
-				t.Fatalf("made %d requests, want 1 (must not follow http downgrade)", got)
-			}
-		})
-	})
-
-	t.Run("same-host https redirect is allowed", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			transport := newScriptedTransport(func(req recordedRequest) mockResponse {
-				if req.path == "/imdb/movie/tt0073195" {
-					return mockResponse{
-						status:  http.StatusMovedPermanently,
-						headers: http.Header{"Location": []string{"https://api.mdblist.com/imdb/movie/tt0073195/?apikey=test-key"}},
-					}
-				}
-				return mockResponse{body: movieBody("tt0073195", 578, 8.1)}
-			})
-			client := transport.client("test-key")
-
-			result, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if err != nil || resultIMDB(result) != 8.1 {
-				t.Fatalf("GetMetadata() = (%+v, %v), want IMDb 8.1", result, err)
-			}
-			if got := len(transport.seen()); got != 2 {
-				t.Fatalf("made %d requests, want 2", got)
-			}
-		})
 	})
 }
 

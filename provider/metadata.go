@@ -19,7 +19,8 @@ type Request struct {
 
 // Ratings maps onto Silo's four rating columns, which the host reads from the
 // plugin's ratings Struct under the keys "imdb" and "tmdb" (0-10) and
-// "rt_critic" and "rt_audience" (0-100). Any other key is ignored host side.
+// "rt_critic" and "rt_audience" (0-100). The two Rotten Tomatoes keys count only
+// because manifest.json declares them under rating_sources.
 type Ratings struct {
 	IMDB       float64
 	TMDB       float64
@@ -67,9 +68,7 @@ type RatingSource struct {
 // nothing to add. Every field is optional: the host merges fill-empty, so
 // anything left at its zero value stays with whichever provider supplied it
 // first.
-//
-// There is deliberately no identity here. This provider never establishes what
-// an item is, so it returns no external IDs even though MDBList reports them.
+// Identity is absent on purpose; see resultFromResponse.
 type Result struct {
 	// ContentRating is MDBList's "certification", e.g. "PG".
 	ContentRating string
@@ -84,9 +83,7 @@ type Result struct {
 
 	// The fields below fill what the primary provider left empty. The host
 	// merges them fill-empty, so none of them can displace TMDB's values.
-	// Countries and keywords are deliberately absent: the host unions list
-	// fields across providers, so MDBList's would be added to TMDB's rather
-	// than fill a blank.
+	// Countries and keywords are absent on purpose; see resultFromResponse.
 	Year             int
 	ReleaseDate      string // movies only
 	FirstAirDate     string // shows only
