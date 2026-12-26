@@ -10,12 +10,13 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"slices"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/time/rate"
 )
@@ -335,6 +336,10 @@ func decodeBatchResponseBody(r route, body []byte, wanted map[string]struct{}, l
 	payload := batchPayload{
 		entries: make(map[string]batchEntry, len(wanted)),
 	}
+	if string(bytes.TrimSpace(body)) == "null" {
+		// It decodes without error, but it does not say every title is unknown.
+		return batchPayload{}, errors.New("answer is null")
+	}
 	// Decoding into arrays skips surplus elements without storing them, so a body
 	// of millions of tiny elements cannot take up many times its own size.
 	var titles [maxBatchAnswers + 1]*mediaResponse
@@ -575,50 +580,36 @@ func clip(text string) string {
 	return strings.ToValidUTF8(text[:maxErrorText], "") + "…"
 }
 
-// redactWithKey scrubs raw, query-escaped, and path-escaped forms of apiKey
-// longest-first in a single pass before stripping any remaining apikey= query
-// parameters. Running key replacement first ensures a key containing query
-// delimiters (such as "foo&bar") echoed after "apikey=" is redacted completely
-// without leaving the trailing "&bar" segment behind.
+// redactWithKey removes the key itself before the apikey= parameters, so a key
+// containing "&" that is echoed after "apikey=" does not leave its tail behind.
 func redactWithKey(message, apiKey string) string {
-	if apiKey == "" {
-		return redact(message)
+	if len(apiKey) > 1024 || !utf8.ValidString(apiKey) { // No real key.
+		return "details withheld"
 	}
-
-	variants := make([]string, 0, 3)
-	for _, candidate := range []string{apiKey, url.QueryEscape(apiKey), url.PathEscape(apiKey)} {
-		if candidate != "" && !slices.Contains(variants, candidate) {
-			variants = append(variants, candidate)
-		}
-	}
-	slices.SortFunc(variants, func(a, b string) int {
-		if len(a) != len(b) {
-			return len(b) - len(a)
-		}
-		return strings.Compare(a, b)
-	})
-
-	// Preserve existing redaction markers and the canonical "apikey=" prefix
-	// whenever a shorter variant could otherwise match inside them.
-	preserved := []string{"apikey=REDACTED", "REDACTED", "apikey="}
-	pairs := make([]string, 0, (len(variants)+len(preserved))*2)
-	p := 0
-	hasReplacement := false
-	for _, v := range variants {
-		for p < len(preserved) && len(preserved[p]) >= len(v) {
-			pairs = append(pairs, preserved[p], preserved[p])
-			p++
-		}
-		if slices.Contains(preserved, v) {
-			continue
-		}
-		pairs = append(pairs, v, "REDACTED")
-		hasReplacement = true
-	}
-	if hasReplacement {
-		message = strings.NewReplacer(pairs...).Replace(message)
+	if apiKey != "" {
+		message = keyPattern(apiKey).ReplaceAllLiteralString(message, "REDACTED")
 	}
 	return redact(message)
+}
+
+// keyPattern matches apiKey with any of its characters percent-encoded or
+// escaped by %q, in any letter case: whoever echoes the key decides how it is
+// written.
+func keyPattern(apiKey string) *regexp.Regexp {
+	var b strings.Builder
+	b.WriteString("(?i)")
+	for _, r := range apiKey {
+		char := string(r)
+		b.WriteString(`(?:\\?` + regexp.QuoteMeta(char) + "|")
+		if r == ' ' {
+			b.WriteString(`\+|`)
+		}
+		for _, octet := range []byte(char) {
+			fmt.Fprintf(&b, "%%%02x", octet)
+		}
+		b.WriteByte(')')
+	}
+	return regexp.MustCompile(b.String())
 }
 
 // redact strips every apikey query parameter (including mixed-case and

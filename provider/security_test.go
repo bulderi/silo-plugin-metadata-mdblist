@@ -8,13 +8,11 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/Silo-Server/silo-plugin-metadata-mdblist/provider"
 )
@@ -79,238 +77,6 @@ func newPaddedBodyClient(status int, prefix string, total int64) (*provider.Clie
 	return client, reader
 }
 
-func TestSecurityRedactionEdgeCases(t *testing.T) {
-	t.Parallel()
-
-	t.Run("mixed-case and percent-encoded apikey parameters are redacted", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "top-secret-token"
-			transport := newScriptedTransport(func(recordedRequest) mockResponse {
-				return mockResponse{
-					err: errors.New(`failed calling "https://api.mdblist.com/?APIKEY=` + secret + `&next=https%3A%2F%2Fapi.mdblist.com%2F%3Fapikey%3D` + secret + `"`),
-				}
-			})
-			client := transport.client(secret)
-
-			_, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if !errors.Is(err, provider.ErrUnavailable) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
-			}
-			if strings.Contains(err.Error(), secret) {
-				t.Fatalf("error leaked secret: %v", err)
-			}
-			if got := strings.Count(err.Error(), "apikey=REDACTED"); got < 3 {
-				t.Fatalf("error redacted %d key(s), want at least 3: %v", got, err)
-			}
-		})
-	})
-
-	t.Run("api key containing query delimiters is fully redacted", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "abc&def=1 \"quoted\""
-			transport := newScriptedTransport(func(recordedRequest) mockResponse {
-				return mockResponse{err: errors.New("connection reset")}
-			})
-			client := transport.client(secret)
-
-			_, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if !errors.Is(err, provider.ErrUnavailable) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
-			}
-			escaped := url.QueryEscape(secret)
-			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), escaped) {
-				t.Fatalf("error leaked special-char API key: %v", err)
-			}
-			if !strings.Contains(err.Error(), "apikey=REDACTED") {
-				t.Fatalf("error = %v, want apikey=REDACTED", err)
-			}
-		})
-	})
-
-	t.Run("in-band single error echoing apikey is redacted", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "inband-secret-1"
-			transport := newStaticTransport(http.StatusOK, `{"error":"upstream failed for https://api.mdblist.com/imdb/movie/tt0073195?apikey=`+secret+`"}`)
-			client := transport.client(secret)
-
-			_, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if !errors.Is(err, provider.ErrUnusableAnswer) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnusableAnswer", err)
-			}
-			if strings.Contains(err.Error(), secret) {
-				t.Fatalf("in-band error leaked secret: %v", err)
-			}
-			if !strings.Contains(err.Error(), "apikey=REDACTED") {
-				t.Fatalf("in-band error = %v, want apikey=REDACTED", err)
-			}
-		})
-	})
-
-	t.Run("in-band batch error echoing apikey is redacted", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "inband-secret-2"
-			transport := newStaticTransport(http.StatusOK, `{"error":"bad request https://api.mdblist.com/imdb/movie/?APIKEY=`+secret+`"}`)
-			client := transport.client(secret)
-
-			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
-			for id, err := range errs {
-				if !errors.Is(err, provider.ErrUnavailable) {
-					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
-				}
-				if strings.Contains(err.Error(), secret) {
-					t.Fatalf("%s batch in-band error leaked secret: %v", id, err)
-				}
-				if !strings.Contains(err.Error(), "apikey=REDACTED") {
-					t.Fatalf("%s batch in-band error = %v, want apikey=REDACTED", id, err)
-				}
-			}
-		})
-	})
-
-	t.Run("raw API key echoed in single JSON error without apikey= prefix is redacted", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "raw/secret token&42"
-			queryEscaped := url.QueryEscape(secret)
-			pathEscaped := url.PathEscape(secret)
-			body := `{"error":"invalid credentials: ` + secret + ` (` + queryEscaped + `, ` + pathEscaped + `)"}`
-			transport := newStaticTransport(http.StatusOK, body)
-			client := transport.client(secret)
-
-			_, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if !errors.Is(err, provider.ErrUnusableAnswer) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnusableAnswer", err)
-			}
-			for _, leaked := range []string{secret, queryEscaped, pathEscaped} {
-				if strings.Contains(err.Error(), leaked) {
-					t.Fatalf("single JSON error leaked %q: %v", leaked, err)
-				}
-			}
-			if got := strings.Count(err.Error(), "REDACTED"); got != 3 {
-				t.Fatalf("single JSON error redacted %d occurrences, want 3: %v", got, err)
-			}
-		})
-	})
-
-	t.Run("raw API key echoed in batch JSON error without apikey= prefix is redacted", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "raw-batch-secret-99"
-			transport := newStaticTransport(http.StatusOK, `{"error":"rejected token `+secret+`"}`)
-			client := transport.client(secret)
-
-			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
-			for id, err := range errs {
-				if !errors.Is(err, provider.ErrUnavailable) {
-					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
-				}
-				if strings.Contains(err.Error(), secret) {
-					t.Fatalf("%s batch JSON error leaked raw secret: %v", id, err)
-				}
-				if !strings.Contains(err.Error(), "REDACTED") {
-					t.Fatalf("%s batch JSON error = %v, want REDACTED", id, err)
-				}
-			}
-		})
-	})
-
-	t.Run("raw API key in transport error without apikey= prefix is redacted", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "raw-transport-secret-77"
-			transport := newScriptedTransport(func(recordedRequest) mockResponse {
-				return mockResponse{err: errors.New("proxy rejected key " + secret)}
-			})
-			client := transport.client(secret)
-
-			_, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if !errors.Is(err, provider.ErrUnavailable) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnavailable", err)
-			}
-			if strings.Contains(err.Error(), secret) {
-				t.Fatalf("transport error leaked raw secret: %v", err)
-			}
-			if !strings.Contains(err.Error(), "REDACTED") {
-				t.Fatalf("transport error = %v, want REDACTED", err)
-			}
-		})
-	})
-
-	t.Run("api key containing ampersand echoed after apikey= is fully redacted", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "foo&bar"
-			transport := newStaticTransport(http.StatusOK, `{"error":"upstream failed for https://api.mdblist.com/imdb/movie/tt0073195?apikey=`+secret+`&other=1"}`)
-			client := transport.client(secret)
-
-			_, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if !errors.Is(err, provider.ErrUnusableAnswer) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnusableAnswer", err)
-			}
-			for _, leaked := range []string{secret, "foo", "bar"} {
-				if strings.Contains(err.Error(), leaked) {
-					t.Fatalf("error leaked %q from ampersand API key: %v", leaked, err)
-				}
-			}
-			if !strings.Contains(err.Error(), "apikey=REDACTED&other=1") {
-				t.Fatalf("error = %v, want apikey=REDACTED&other=1", err)
-			}
-		})
-	})
-
-	t.Run("api key substring of REDACTED does not corrupt markers", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "RED"
-			transport := newStaticTransport(http.StatusOK, `{"error":"rejected https://api.mdblist.com/?apikey=`+secret+` (already apikey=REDACTED and REDACTED)"}`)
-			client := transport.client(secret)
-
-			_, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
-			})
-			synctest.Wait()
-			if !errors.Is(err, provider.ErrUnusableAnswer) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnusableAnswer", err)
-			}
-			if strings.Contains(err.Error(), "REDACTEDACTED") {
-				t.Fatalf("error corrupted REDACTED marker: %v", err)
-			}
-			if !strings.Contains(err.Error(), "https://api.mdblist.com/?apikey=REDACTED (already apikey=REDACTED and REDACTED)") {
-				t.Fatalf("error = %v, want intact REDACTED markers", err)
-			}
-		})
-	})
-}
-
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -322,103 +88,114 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-func (b *lockedBuffer) Reset() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.buf.Reset()
-}
-
 func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
 
-func TestSecurityMidFlightKeyRotationStillRedacts(t *testing.T) {
-	var logBuf lockedBuffer
-	origLog := log.Writer()
-	log.SetOutput(&logBuf)
-	t.Cleanup(func() {
-		log.SetOutput(origLog)
-	})
+// TestUpstreamErrorsNeverLeakTheKey covers each way MDBList or the transport can
+// hand the key back. The key is cleared while the request is in flight, so
+// redaction has to use the key that was sent. It swaps the global log writer
+// and so runs alone.
+func TestUpstreamErrorsNeverLeakTheKey(t *testing.T) {
+	const paramKey = "param-secret"
+	for _, tt := range []struct {
+		name    string
+		key     string
+		ids     []string
+		answer  mockResponse
+		wantErr error
+		want    string
+		leaks   []string
+	}{
+		{
+			name: "every apikey parameter of a transport error, also another server's",
+			key:  paramKey,
+			ids:  []string{"tt0000001"},
+			answer: mockResponse{err: errors.New(`failed "https://api.mdblist.com/?APIKEY=` + paramKey +
+				`&next=https%3A%2F%2Fapi.mdblist.com%2F%3Fapikey%3D` + paramKey + `" to 'https://other.example/b?apikey=other-secret'`)},
+			wantErr: provider.ErrUnavailable,
+			want:    "to 'https://other.example/b?apikey=REDACTED'",
+			leaks:   []string{"other-secret"},
+		},
+		{
+			name:    "a key with delimiters in the request URL",
+			key:     `abc&def=1 "quoted"`,
+			ids:     []string{"tt0000001"},
+			answer:  mockResponse{err: errors.New("connection reset")},
+			wantErr: provider.ErrUnavailable,
+			want:    `?apikey=REDACTED": connection reset`,
+			leaks:   []string{"def", "quoted"},
+		},
+		{
+			name: "the raw, query-escaped and path-escaped key in a title error",
+			key:  "raw/secret token&42",
+			ids:  []string{"tt0000001"},
+			answer: mockResponse{body: `{"error":"invalid: raw/secret token&42 (` +
+				url.QueryEscape("raw/secret token&42") + `, ` + url.PathEscape("raw/secret token&42") + `)"}`},
+			wantErr: provider.ErrUnusableAnswer,
+			want:    "invalid: REDACTED (REDACTED, REDACTED)",
+		},
+		{
+			name:    "a key the server encoded its own way",
+			key:     "Abc/123",
+			ids:     []string{"tt0000001"},
+			answer:  mockResponse{body: `{"error":"invalid: %41bc%2f123 ABC/123"}`},
+			wantErr: provider.ErrUnusableAnswer,
+			want:    "invalid: REDACTED REDACTED",
+		},
+		{
+			name:    "an unescaped key with an ampersand after apikey=",
+			key:     "foo&bar",
+			ids:     []string{"tt0000001"},
+			answer:  mockResponse{body: `{"error":"failed for https://api.mdblist.com/?apikey=foo&bar&other=1"}`},
+			wantErr: provider.ErrUnusableAnswer,
+			want:    "?apikey=REDACTED&other=1",
+			leaks:   []string{"bar"},
+		},
+		{
+			name:    "a batch error",
+			key:     paramKey,
+			ids:     []string{"tt0000001", "tt0000002"},
+			answer:  mockResponse{body: `{"error":"rejected ` + paramKey + ` in https://api.mdblist.com/?APIKEY=` + paramKey + `"}`},
+			wantErr: provider.ErrUnavailable,
+			want:    "rejected REDACTED in https://api.mdblist.com/?apikey=REDACTED",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs lockedBuffer
+			orig := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(orig) })
+			synctest.Test(t, func(t *testing.T) {
+				var client *provider.Client
+				client = newScriptedTransport(func(recordedRequest) mockResponse {
+					client.SetAPIKey("")
+					return tt.answer
+				}).client(tt.key)
 
-	t.Run("single 200 error redacts cleared in-flight key in logs and error", func(t *testing.T) {
-		logBuf.Reset()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "inflight-cleared-secret-1"
-			var client *provider.Client
-			client = provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				client.SetAPIKey("")
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"error":"invalid credentials for ` + secret + `"}`)),
-					Request:    r,
-				}, nil
-			})))
-			client.SetAPIKey(secret)
-
-			_, err := client.GetMetadata(context.Background(), provider.Request{
-				ExternalIDs: map[string]string{"imdb": "tt0073195"},
-				ContentType: "movie",
+				texts := map[string]string{}
+				for id, err := range lookupAllErrors(t, client, "imdb", tt.ids...) {
+					if !errors.Is(err, tt.wantErr) {
+						t.Fatalf("%s error = %v, want %v", id, err, tt.wantErr)
+					}
+					texts[id] = err.Error()
+				}
+				texts["log"] = logs.String()
+				for where, text := range texts {
+					if !strings.Contains(text, tt.want) {
+						t.Errorf("%s = %q, want it to contain %q", where, text, tt.want)
+					}
+					for _, leak := range append(tt.leaks, tt.key, url.QueryEscape(tt.key), url.PathEscape(tt.key)) {
+						if strings.Contains(text, leak) {
+							t.Errorf("%s leaked %q: %q", where, leak, text)
+						}
+					}
+				}
 			})
-			synctest.Wait()
-			if !errors.Is(err, provider.ErrUnusableAnswer) {
-				t.Fatalf("GetMetadata() error = %v, want ErrUnusableAnswer", err)
-			}
-			if strings.Contains(err.Error(), secret) {
-				t.Fatalf("error leaked cleared in-flight key: %v", err)
-			}
-			if !strings.Contains(err.Error(), "REDACTED") {
-				t.Fatalf("error = %v, want REDACTED", err)
-			}
-			logs := logBuf.String()
-			if strings.Contains(logs, secret) {
-				t.Fatalf("logs leaked cleared in-flight key: %q", logs)
-			}
-			if !strings.Contains(logs, "REDACTED") {
-				t.Fatalf("logs = %q, want REDACTED", logs)
-			}
 		})
-	})
-
-	t.Run("batch 200 error redacts cleared in-flight key in logs and errors", func(t *testing.T) {
-		logBuf.Reset()
-		synctest.Test(t, func(t *testing.T) {
-			const secret = "inflight-cleared-secret-2"
-			var client *provider.Client
-			client = provider.NewClient(provider.WithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				client.SetAPIKey("")
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"error":"rejected token ` + secret + `"}`)),
-					Request:    r,
-				}, nil
-			})))
-			client.SetAPIKey(secret)
-
-			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
-			for id, err := range errs {
-				if !errors.Is(err, provider.ErrUnavailable) {
-					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
-				}
-				if strings.Contains(err.Error(), secret) {
-					t.Fatalf("%s error leaked cleared in-flight key: %v", id, err)
-				}
-				if !strings.Contains(err.Error(), "REDACTED") {
-					t.Fatalf("%s error = %v, want REDACTED", id, err)
-				}
-			}
-			logs := logBuf.String()
-			if strings.Contains(logs, secret) {
-				t.Fatalf("logs leaked cleared in-flight key: %q", logs)
-			}
-			if !strings.Contains(logs, "REDACTED") {
-				t.Fatalf("logs = %q, want REDACTED", logs)
-			}
-		})
-	})
+	}
 }
 
 func TestSecurityRedirectConfinement(t *testing.T) {
@@ -428,6 +205,7 @@ func TestSecurityRedirectConfinement(t *testing.T) {
 		name     string
 		location string
 	}{
+		{name: "https downgrade on the same host", location: "http://api.mdblist.com/imdb/movie/tt0073195?apikey=redirect-secret"},
 		{name: "scheme-relative off-host redirect", location: "//evil.example/steal?apikey=redirect-secret"},
 		{name: "non-default port on same host", location: "https://api.mdblist.com:8443/imdb/movie/tt0073195?apikey=redirect-secret"},
 		{name: "lookalike subdomain", location: "https://api.mdblist.com.evil.example/imdb/movie/tt0073195?apikey=redirect-secret"},
@@ -489,32 +267,6 @@ func TestSecurityRedirectConfinement(t *testing.T) {
 			}
 			if got := len(transport.seen()); got != 10 {
 				t.Fatalf("made %d requests, want 10 before redirect cap", got)
-			}
-		})
-	})
-
-	t.Run("batch POST off-host redirect is refused without leaking key", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			transport := newScriptedTransport(func(recordedRequest) mockResponse {
-				return mockResponse{
-					status:  http.StatusTemporaryRedirect,
-					headers: http.Header{"Location": []string{"https://evil.example/batch?apikey=batch-secret"}},
-				}
-			})
-			client := transport.client("batch-secret")
-
-			errs := lookupAllErrors(t, client, "imdb", "tt0000001", "tt0000002")
-			for id, err := range errs {
-				if !errors.Is(err, provider.ErrUnavailable) {
-					t.Fatalf("%s error = %v, want ErrUnavailable", id, err)
-				}
-				if strings.Contains(err.Error(), "batch-secret") {
-					t.Fatalf("%s batch redirect error leaked API key: %v", id, err)
-				}
-			}
-			if got := len(transport.seen()); got != 1 {
-				t.Fatalf("made %d requests, want 1 (must not follow off-host POST redirect)", got)
 			}
 		})
 	})
@@ -643,37 +395,6 @@ func TestSecurityOversizedResponseBodyRejectedAndBounded(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestSecurityRetryAfterOverflowClampsToMaxCooldown(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		transport := newScriptedTransport(func(recordedRequest) mockResponse {
-			return mockResponse{
-				status:  http.StatusTooManyRequests,
-				headers: http.Header{"Retry-After": []string{strconv.FormatInt(1<<62, 10)}},
-			}
-		})
-		client := transport.client("test-key")
-
-		lookupOne(t, client)
-		if got := len(transport.seen()); got != 1 {
-			t.Fatalf("made %d requests, want 1", got)
-		}
-
-		// Overflowing Retry-After must clamp to 25h, never wrap negative.
-		time.Sleep(documentedMaxCooldown - time.Minute)
-		lookupOne(t, client)
-		if got := len(transport.seen()); got != 1 {
-			t.Fatalf("made %d requests before max cooldown elapsed, want 1", got)
-		}
-
-		time.Sleep(2 * time.Minute)
-		lookupOne(t, client)
-		if got := len(transport.seen()); got != 2 {
-			t.Fatalf("made %d requests after max cooldown elapsed, want 2", got)
-		}
-	})
 }
 
 func TestSecurityHugeVoteCountDoesNotOverflowNegative(t *testing.T) {

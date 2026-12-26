@@ -34,6 +34,9 @@ const (
 	batchIdleAfter  = 5 * time.Second
 	// maxBatchSize is the most IDs sent in one batch request.
 	maxBatchSize = 200
+	// maxSingleFallback is the most unanswered IDs per unmatched answer that are
+	// looked up one by one. With more, halving finds the odd answers cheaper.
+	maxSingleFallback = 8
 	// batchLimitTTL is how long a lowered limit holds. A transient refusal
 	// can lower it to one, which would otherwise turn batching off, and
 	// multiply the requests a library costs, until the plugin restarts.
@@ -61,7 +64,7 @@ type batchReply struct {
 	// form the endpoint does not take), so smaller requests may work.
 	rejected bool
 	// answers is what MDBList said. An ID absent from it is unknown, unless
-	// unmatched > 0 calls for single lookups.
+	// unmatched > 0 calls for asking again.
 	answers   map[string]lookupResult
 	unmatched int
 	label     string
@@ -214,21 +217,16 @@ func (s *batchScheduler) resolve(ctx context.Context, r route, ids []string) (re
 	// remembered. A refusal caused by one bad ID keeps failing in whichever
 	// half holds it, and must not turn batching off for every later lookup on
 	// the route.
-	half := len(ids) / 2
-	leftIDs, rightIDs := ids[:half], ids[half:]
-	left, leftAccepted := s.resolve(ctx, r, leftIDs)
-	if abortErr := batchAbortError(ctx, leftIDs, left); abortErr != nil {
-		fillError(left, rightIDs, abortErr)
-		return left, false
+	half := (len(ids) + 1) / 2
+	results, accepted = s.resolveChunks(ctx, r, ids, half)
+	if accepted {
+		s.lowerLimit(r, half, generation)
 	}
-	right, rightAccepted := s.resolve(ctx, r, rightIDs)
-	maps.Copy(left, right)
-	if leftAccepted && rightAccepted {
-		s.lowerLimit(r, len(ids)-half, generation)
-	}
-	return left, false
+	return results, false
 }
 
+// resolveChunks resolves ids in groups of at most limit, stopping early on a
+// client-wide failure or expired batch budget.
 func (s *batchScheduler) resolveChunks(ctx context.Context, r route, ids []string, limit int) (map[string]lookupResult, bool) {
 	results := make(map[string]lookupResult, len(ids))
 	accepted := true
@@ -246,26 +244,23 @@ func (s *batchScheduler) resolveChunks(ctx context.Context, r route, ids []strin
 	return results, accepted
 }
 
-// fallbackUnmatched looks up IDs left unanswered after a batch contained
-// elements that could not be matched to any requested ID, stopping early on a
-// client-wide failure or expired batch budget.
+// fallbackUnmatched asks again for the IDs a batch left unanswered when it also
+// held answers that match no requested ID, since one of those may belong to any
+// of them. Halving a long list first finds a few odd answers in few requests.
 func (s *batchScheduler) fallbackUnmatched(ctx context.Context, r route, ids []string, answers map[string]lookupResult, unmatched int, label string) {
-	log.Printf("mdblist: %d answers to %s matched no requested ID; looking up the unanswered IDs singly", unmatched, label)
-	var stopErr error
+	var unanswered []string
 	for _, id := range ids {
-		if _, answered := answers[id]; answered {
-			continue
-		}
-		if stopErr != nil {
-			answers[id] = lookupResult{err: stopErr}
-			continue
-		}
-		response, err := s.fetchSingle(ctx, r, id)
-		answers[id] = lookupResult{response: response, err: err}
-		if isClientAbortError(ctx, err) {
-			stopErr = err
+		if _, answered := answers[id]; !answered {
+			unanswered = append(unanswered, id)
 		}
 	}
+	log.Printf("mdblist: %d answers to %s matched no requested ID; asking again for the %d unanswered IDs", unmatched, label, len(unanswered))
+	size := 1
+	if len(unanswered) > maxSingleFallback*unmatched {
+		size = (len(unanswered) + 1) / 2
+	}
+	results, _ := s.resolveChunks(ctx, r, unanswered, size)
+	maps.Copy(answers, results)
 }
 
 func allSucceeded(answers map[string]lookupResult) bool {

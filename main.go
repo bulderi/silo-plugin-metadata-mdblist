@@ -28,6 +28,11 @@ var version string
 //go:embed manifest.json
 var manifestJSON []byte
 
+// metadataServer answers only Search and GetMetadata; the embedded server
+// reports the other RPCs as unimplemented. Silo then asks another provider for a
+// person, where an empty answer would count as not found. It never asks this
+// plugin for seasons, episodes or images: that takes an ID of the plugin's own or
+// lookup_images in the manifest, and either would need those RPCs here.
 type metadataServer struct {
 	pluginv1.UnimplementedMetadataProviderServer
 	client *provider.Client
@@ -91,35 +96,6 @@ func lookupStatus(err error) error {
 	return status.Error(code, err.Error())
 }
 
-// The remaining MetadataProvider RPCs exist because the host calls every
-// method on every provider in a library's chain. MDBList has no data for any
-// of them, so each answers empty and successfully; returning an error here
-// would add a failure to every match and refresh in the host.
-
-func (s *metadataServer) GetPersonDetail(context.Context, *pluginv1.GetPersonDetailRequest) (*pluginv1.GetPersonDetailResponse, error) {
-	return &pluginv1.GetPersonDetailResponse{}, nil
-}
-
-func (s *metadataServer) GetSeasons(context.Context, *pluginv1.GetSeasonsRequest) (*pluginv1.GetSeasonsResponse, error) {
-	return &pluginv1.GetSeasonsResponse{}, nil
-}
-
-func (s *metadataServer) GetEpisodes(context.Context, *pluginv1.GetEpisodesRequest) (*pluginv1.GetEpisodesResponse, error) {
-	return &pluginv1.GetEpisodesResponse{}, nil
-}
-
-func (s *metadataServer) GetImages(context.Context, *pluginv1.GetImagesRequest) (*pluginv1.GetImagesResponse, error) {
-	return &pluginv1.GetImagesResponse{}, nil
-}
-
-func (s *metadataServer) ResolveImageURL(context.Context, *pluginv1.ResolveImageURLRequest) (*pluginv1.ResolveImageURLResponse, error) {
-	return &pluginv1.ResolveImageURLResponse{}, nil
-}
-
-func (s *metadataServer) ResolveImageURLs(context.Context, *pluginv1.ResolveImageURLsRequest) (*pluginv1.ResolveImageURLsResponse, error) {
-	return &pluginv1.ResolveImageURLsResponse{}, nil
-}
-
 // main serves the plugin through the SDK's manifest bootstrap: it loads and
 // validates the embedded manifest, stamps the build version and the binary's
 // checksum, answers the "manifest" subcommand, and runs the SDK's Runtime
@@ -146,10 +122,8 @@ func apiKeyFromConfig(entries []*pluginv1.ConfigEntry) string {
 	return ""
 }
 
-// metadataItemFromResult builds the wire item. It sets no ProviderIds: this
-// provider never identifies an item, and anything it put there would be merged
-// into the item's durable identity set host side. Every other field is merged
-// fill-empty, so it only lands where the primary provider left a blank.
+// metadataItemFromResult builds the wire item. It sets no ProviderIds, for the
+// reason given at resultFromResponse in the provider package.
 func metadataItemFromResult(result *provider.Result, itemType string) *pluginv1.MetadataItem {
 	return &pluginv1.MetadataItem{
 		ItemType:         itemType,
@@ -229,7 +203,6 @@ func setPositive(fields map[string]*structpb.Value, key string, value float64) {
 }
 
 // stringMapFromStruct extracts string-valued external IDs from the wire Struct.
-// Key normalization lives in provider.Client.GetMetadata.
 func stringMapFromStruct(value *structpb.Struct) map[string]string {
 	result := make(map[string]string, len(value.GetFields()))
 	for key, raw := range value.GetFields() {

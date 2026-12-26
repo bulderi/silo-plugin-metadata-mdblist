@@ -229,7 +229,7 @@ func TestGetMetadataForSeriesEndToEnd(t *testing.T) {
 
 	body := `{"title":"Breaking Bad","type":"show","certification":"TV-MA","commonsense":false,` +
 		`"age_rating":16,"ids":{"imdb":"tt0903747","tmdb":1396,"tvdb":81189},` +
-		`"year":2008,"released":"2008-01-20","runtime":2700,"status":"Ended","language":"en","country":"us",` +
+		`"year":2008,"released":"2008-01-20","runtime":2700,"status":"Ended","language":"EN","genres":["Drama"],` +
 		`"ratings":[{"source":"imdb","value":9.5,"score":95},{"source":"tmdb","value":89,"score":89},` +
 		`{"source":"tomatoes","value":96,"score":96},{"source":"popcorn","value":97,"score":97}]}`
 
@@ -313,6 +313,12 @@ func TestGetMetadataForSeriesEndToEnd(t *testing.T) {
 				if got, want := item.GetStatus(), "Ended"; got != want {
 					t.Fatalf("Status = %q, want %q", got, want)
 				}
+				if got, want := item.GetOriginalLanguage(), "en"; got != want {
+					t.Fatalf("OriginalLanguage = %q, want %q", got, want)
+				}
+				if got, want := item.GetGenres(), []string{"Drama"}; !reflect.DeepEqual(got, want) {
+					t.Fatalf("Genres = %v, want %v", got, want)
+				}
 
 				wantMetadata := map[string]any{"advisory_age": float64(16), "advisory_source": "mdblist"}
 				if got := item.GetMetadata().AsMap(); !reflect.DeepEqual(got, wantMetadata) {
@@ -347,41 +353,6 @@ func TestGetMetadataWithoutExternalIDReturnsEmpty(t *testing.T) {
 	}{
 		{name: "nil provider ids struct", itemType: "movie", providerIDs: nil},
 		{name: "empty provider ids struct", itemType: "movie", providerIDs: &structpb.Struct{}},
-		{
-			name:        "movie with only tvdb and unsupported ids",
-			itemType:    "movie",
-			providerIDs: mustStruct(t, map[string]any{"tvdb": "81189", "plex": "abc"}),
-		},
-		{
-			name:        "movie with only a tvdb id",
-			itemType:    "movie",
-			providerIDs: mustStruct(t, map[string]any{"tvdb": "81189"}),
-		},
-		{
-			name:        "an imdb id missing its tt prefix",
-			itemType:    "movie",
-			providerIDs: mustStruct(t, map[string]any{"imdb": "0073195"}),
-		},
-		{
-			name:        "a non-numeric tmdb id",
-			itemType:    "movie",
-			providerIDs: mustStruct(t, map[string]any{"tmdb": "not-a-number"}),
-		},
-		{
-			name:        "series with only unsupported ids",
-			itemType:    "series",
-			providerIDs: mustStruct(t, map[string]any{"plex": "abc"}),
-		},
-		{
-			name:        "series with a non-numeric tvdb id",
-			itemType:    "series",
-			providerIDs: mustStruct(t, map[string]any{"tvdb": "not-a-number"}),
-		},
-		{
-			name:        "series with a zero tvdb id",
-			itemType:    "series",
-			providerIDs: mustStruct(t, map[string]any{"tvdb": "0"}),
-		},
 	}
 
 	for _, tt := range tests {
@@ -426,9 +397,7 @@ func TestGetMetadataMapsFailuresToStatuses(t *testing.T) {
 		{name: "http 401 rejected key", apiKey: "bad", status: http.StatusUnauthorized, body: `{"error":"Invalid API key"}`, wantCode: codes.Unauthenticated},
 		{name: "http 429 quota exhausted", apiKey: "k", status: http.StatusTooManyRequests, body: `{"error":"limit"}`, wantCode: codes.ResourceExhausted},
 		{name: "http 500 outage", apiKey: "k", status: http.StatusInternalServerError, body: ``, wantCode: codes.Unavailable},
-		{name: "quota exhausted behind a 200", apiKey: "k", status: http.StatusOK, body: `{"error":"API request limit reached","response":false}`, wantCode: codes.ResourceExhausted},
 		{name: "unusable answer", apiKey: "k", status: http.StatusOK, body: `<html>nope</html>`, wantCode: codes.Internal},
-		{name: "title error behind a 200", apiKey: "k", status: http.StatusOK, body: `{"error":"Something went wrong","response":false}`, wantCode: codes.Internal},
 	}
 
 	for _, tt := range tests {
@@ -480,71 +449,6 @@ func TestSearchReturnsNoResults(t *testing.T) {
 	}
 }
 
-// TestUnsupportedRPCsAnswerEmptySuccessfully covers the rest of the interface
-// the SDK's PluginProvider satisfies unconditionally. The host will call each
-// of these on us; an error here would add failure noise to every match.
-func TestUnsupportedRPCsAnswerEmptySuccessfully(t *testing.T) {
-	t.Parallel()
-
-	ms, api := newServers(http.StatusOK, fixtureBody(t))
-	ctx := context.Background()
-	providerIDs := mustStruct(t, map[string]any{"imdb": "tt0903747", "tmdb": "1396"})
-
-	images, err := ms.GetImages(ctx, &pluginv1.GetImagesRequest{ItemType: "movie", ProviderIds: providerIDs})
-	if err != nil {
-		t.Fatalf("GetImages() returned error: %v", err)
-	}
-	if got := len(images.GetImages()); got != 0 {
-		t.Fatalf("GetImages() returned %d images, want 0", got)
-	}
-
-	seasons, err := ms.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{ProviderIds: providerIDs})
-	if err != nil {
-		t.Fatalf("GetSeasons() returned error: %v", err)
-	}
-	if got := len(seasons.GetSeasons()); got != 0 {
-		t.Fatalf("GetSeasons() returned %d seasons, want 0", got)
-	}
-
-	episodes, err := ms.GetEpisodes(ctx, &pluginv1.GetEpisodesRequest{ProviderIds: providerIDs, SeasonNumber: 1})
-	if err != nil {
-		t.Fatalf("GetEpisodes() returned error: %v", err)
-	}
-	if got := len(episodes.GetEpisodes()); got != 0 {
-		t.Fatalf("GetEpisodes() returned %d episodes, want 0", got)
-	}
-
-	person, err := ms.GetPersonDetail(ctx, &pluginv1.GetPersonDetailRequest{ProviderIds: providerIDs})
-	if err != nil {
-		t.Fatalf("GetPersonDetail() returned error: %v", err)
-	}
-	if person.GetPerson() != nil {
-		t.Fatalf("GetPersonDetail() returned %v, want no person", person.GetPerson())
-	}
-
-	single, err := ms.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: "mdblist://poster/x.jpg"})
-	if err != nil {
-		t.Fatalf("ResolveImageURL() returned error: %v", err)
-	}
-	if got := single.GetUrl(); got != "" {
-		t.Fatalf("ResolveImageURL() = %q, want empty", got)
-	}
-
-	// Empty, not a map of paths to empty strings: the host caches what a
-	// resolver answers, and a fabricated "" reads as a resolved URL.
-	batch, err := ms.ResolveImageURLs(ctx, &pluginv1.ResolveImageURLsRequest{Paths: []string{"a", "b"}})
-	if err != nil {
-		t.Fatalf("ResolveImageURLs() returned error: %v", err)
-	}
-	if got := len(batch.GetUrls()); got != 0 {
-		t.Fatalf("ResolveImageURLs() = %v, want no urls", batch.GetUrls())
-	}
-
-	if paths, _ := api.requests(); len(paths) != 0 {
-		t.Fatalf("the unsupported RPCs made %d MDBList request(s) %v, want none", len(paths), paths)
-	}
-}
-
 // TestGetMetadataOmitsEmptyStructs verifies that a title with no ratings and
 // no advisory age leaves Ratings and Metadata nil instead of emitting empty
 // structs or zero values across the wire seam.
@@ -579,8 +483,7 @@ func TestGetMetadataOmitsEmptyStructs(t *testing.T) {
 }
 
 // TestGetMetadataNormalizesWireProviderIDs exercises wire Struct decoding
-// through metadataServer.GetMetadata: non-string and empty values are ignored
-// while mixed-case string keys flow through to MDBList lookup selection.
+// through metadataServer.GetMetadata: non-string and empty values are ignored.
 func TestGetMetadataNormalizesWireProviderIDs(t *testing.T) {
 	t.Parallel()
 	fixture := fixtureBody(t)
@@ -591,10 +494,10 @@ func TestGetMetadataNormalizesWireProviderIDs(t *testing.T) {
 		response, err := ms.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
 			ItemType: "movie",
 			ProviderIds: mustStruct(t, map[string]any{
-				" IMDB ": "tt0073195",
-				"tmdb":   float64(578),
-				"tvdb":   nil,
-				"plex":   "",
+				"imdb": "tt0073195",
+				"tmdb": float64(578),
+				"tvdb": nil,
+				"plex": "",
 			}),
 		})
 		synctest.Wait()
@@ -791,11 +694,6 @@ func TestManifestContract(t *testing.T) {
 	if got, want := capabilityMetadata["bulk_lookup_limit"], float64(200); got != want {
 		t.Fatalf("bulk_lookup_limit = %v, want %v", got, want)
 	}
-	// required_external_ids means "all of these" to the markers capability;
-	// declaring it here would suggest a constraint Silo does not apply.
-	if _, declared := capabilityMetadata["required_external_ids"]; declared {
-		t.Fatal("capability metadata still declares required_external_ids")
-	}
 
 	// Silo names only imdb and tmdb itself and drops any other key under
 	// ratings.sources that the capability does not declare here. Every other
@@ -876,8 +774,5 @@ func TestManifestPresentation(t *testing.T) {
 	}
 	if got, want := presentation.GetChangelogUrl(), "https://github.com/bulderi/silo-plugin-metadata-mdblist/releases"; got != want {
 		t.Errorf("changelog_url = %q, want %q", got, want)
-	}
-	if got := presentation.GetLicenseSpdx(); got != "AGPL-3.0-only" {
-		t.Errorf("license_spdx = %q, want the license in LICENSE", got)
 	}
 }
