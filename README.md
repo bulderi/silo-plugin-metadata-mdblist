@@ -145,9 +145,8 @@ On the title page of a movie or series in your library, the ratings form a
 **Reception** block: a heading, scores with their scale (`7.2/10`), and the
 number of votes behind each score, or of reviews for Tomatometer, Metacritic
 critics and Roger Ebert. The counts come from the title's `rating_sources`; a
-source that reports none shows only its score. A source the script has no logo
-for, such as TheTVDB, shows no scale. Episodes keep Silo's own rating line. The
-block's own words are English whatever language Silo shows.
+source that reports none shows only its score. Episodes keep Silo's own rating
+line. The block's own words are English whatever language Silo shows.
 
 | Mark | Logo |
 | --- | --- |
@@ -166,14 +165,15 @@ block's own words are English whatever language Silo shows.
 external network requests. On web title pages, it wraps same-origin `fetch`
 calls to `/api/v2/catalog/items/<id>` and appends missing enabled sources from
 the response's `rating_sources` array in `/api/v2/capabilities/ratings` order.
-If you open a title page directly before Silo loads capabilities, the script
-makes one same-origin GET to `/api/v2/capabilities/ratings`. On any error it
-falls back to Silo's untouched response. Only exact source names get logos, so
+It reads that list itself, at most once a minute, when a title has such scores.
+Sources declared by plugins the script does not know are not added. On any
+error, or after five seconds without an answer, it falls back to Silo's
+untouched response. Only exact source names get logos, so
 partial marks such as "RT Top Critics" and unknown sources stay in Silo's native
 text, weight, and hero shadow. Screen readers and copy-paste still see the
 original names, and if Silo changes its markup the plain text shows again. The
 logos are their owners' trademarks, taken from the owners' own sites for
-personal use; the source files are in `extras/logos`.
+personal use; `extras/logos` holds them cropped to the icon.
 
 Load the file in one of these ways:
 
@@ -385,33 +385,17 @@ The build takes its version from `manifest.json`, so Silo's plugin admin shows
 which build is installed. [CONTRIBUTING.md](CONTRIBUTING.md) lists the checks
 to run before a pull request.
 
-`make logos` rebuilds `extras/silo-rating-logos.js` with `extras/build.py`
-using only the Python 3 standard library. It reads declared rating source names,
-scales, and percent flags from `manifest.json` alongside built-in and companion
-plugin sources in `extras/build.py`, prepares the source SVGs in `extras/logos`
-as `data:image/svg+xml` URIs, and bundles them with `extras/runtime.js` (a
-`MutationObserver` that stamps `data-srl-*` attributes without deleting,
-replacing, or reparenting React's DOM nodes, a `<style>` block drawing logos on
-`::before`, and a fail-open same-origin `fetch` wrapper that appends enabled
-`rating_sources` beyond Silo's three-rating cap on title pages).
-`make logos-check` verifies that the committed script matches `manifest.json`,
-`extras/runtime.js`, and `extras/logos`, runs `extras/test_build.py`, and runs
-the runtime tests in `extras/test_runtime.mjs` with Node.js.
+`make logos` rebuilds `extras/silo-rating-logos.js` from `manifest.json`,
+`extras/runtime.js`, and `extras/logos`. `make logos-check` verifies that the
+committed script is up to date and runs its Python and Node.js tests.
 
 ### Release
 
-Bump `version` in `manifest.json`, add the changes to
-[CHANGELOG.md](CHANGELOG.md), and push a matching tag, `v` plus the version;
-there is no automatic version bump. The release workflow takes the release
-notes from the version's CHANGELOG section, runs the CI checks, builds every
-platform, signs the binaries with a GitHub build provenance attestation, and
-publishes them with `checksums.txt`, the signature bundle
-`plugin.sigstore.json`, and `index.json`, written by `cmd/genindex`. It then
-commits that `index.json` to `main`, which is the file the install URL serves.
-
-From 1.0.0 this build has its own semantic version, which Silo compares to
-offer updates: a fix raises the patch number, a feature the minor number, and a
-change an administrator has to act on the major number.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to cut a release. Pushing its tag
+runs the CI checks, builds and signs every platform, and publishes the binaries
+with `checksums.txt`, the signature bundle `plugin.sigstore.json`, and
+`index.json`. It then commits that `index.json` to `main`, the file the install
+URL serves.
 
 Each release from 0.5.2-letterboxd on is signed. Silo verifies that this
 repository's release workflow built the binary from the version's tag and shows
